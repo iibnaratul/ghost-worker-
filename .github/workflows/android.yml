@@ -32,12 +32,7 @@ jobs:
       - name: Set up Android SDK, NDK r26+, and CMake
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platform-tools
-            build-tools;35.0.0
-            platforms;android-35
-            ndk;${{ env.NDK_VERSION }}
-            cmake;${{ env.CMAKE_VERSION }}
+          packages: "platform-tools build-tools;35.0.0 platforms;android-35 ndk;${{ env.NDK_VERSION }} cmake;${{ env.CMAKE_VERSION }}"
 
       - name: Clone llama.cpp (shallow)
         run: |
