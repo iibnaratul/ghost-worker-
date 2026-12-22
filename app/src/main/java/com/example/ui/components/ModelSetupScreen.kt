@@ -124,6 +124,9 @@ fun ModelSetupScreen(
                 if (modelState.lastTokensPerSec > 0f) {
                     InfoRow("MEASURED SPEED", "${String.format(Locale.US, "%.1f", modelState.lastTokensPerSec)} tok/s")
                 }
+                if (modelState.lastTtftMs >= 0L) {
+                    InfoRow("TIME TO FIRST TOKEN", "${modelState.lastTtftMs} ms")
+                }
                 if (modelState.copyProgressPercent != null) {
                     Spacer(Modifier.height(10.dp))
                     Text("COPYING TO APP STORAGE: ${modelState.copyProgressPercent}%", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
@@ -150,19 +153,35 @@ fun ModelSetupScreen(
                 }
             }
 
-            // On-device streaming smoke test (only when loaded or generating)
+            // On-device streaming smoke test (only when loaded, generating, or has prior output)
             if (modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING || smokeTestOutput.isNotBlank()) {
                 GhostPanel(borderColor = if (smokeTestRunning) SignalCyan else SignalGreen) {
                     SectionHeader(
                         title = "STREAMING SMOKE TEST",
-                        meta = if (smokeTestRunning) "RUNNING" else if (modelState.lastTokensPerSec > 0f) "${String.format(Locale.US, "%.1f", modelState.lastTokensPerSec)} TOK/S" else "REAL GEN",
+                        meta = if (smokeTestRunning) {
+                            "${modelState.genPhase} · ${modelState.genTokenCount}T"
+                        } else if (modelState.lastTokensPerSec > 0f) {
+                            "${String.format(Locale.US, "%.1f", modelState.lastTokensPerSec)} TOK/S"
+                        } else {
+                            "REAL GEN"
+                        },
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Prompt: \"Answer in one short sentence: What is 2 + 2?\" (max 48 tokens, temp 0.0)",
+                        text = "Prompt: \"Answer in one short sentence: What is 2 + 2?\" (chat template auto, max 48 tokens, greedy temp 0.0, 30s TTFT watchdog)",
                         style = MaterialTheme.typography.labelSmall,
                         color = GlyphDim,
                     )
+                    if (smokeTestRunning || modelState.genElapsedMs > 0L) {
+                        Spacer(Modifier.height(6.dp))
+                        val elapsedSec = modelState.genElapsedMs / 1000f
+                        val ttftText = if (modelState.lastTtftMs >= 0L) " · TTFT ${modelState.lastTtftMs}ms" else ""
+                        Text(
+                            text = "PHASE: ${modelState.genPhase} · TOKENS: ${modelState.genTokenCount} · ELAPSED: ${String.format(Locale.US, "%.1f", elapsedSec)}s$ttftText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SignalCyan,
+                        )
+                    }
                     if (smokeTestOutput.isNotBlank()) {
                         Spacer(Modifier.height(6.dp))
                         Text(smokeTestOutput, style = MaterialTheme.typography.bodySmall, color = GlyphWhite)

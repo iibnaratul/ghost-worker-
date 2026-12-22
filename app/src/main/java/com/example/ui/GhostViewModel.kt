@@ -4,6 +4,10 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.core.storage.FileSortOrder
+import com.example.core.storage.NativeDirEntry
+import com.example.core.storage.NativeDirListing
+import com.example.core.storage.ScanProgress
 import com.example.data.local.database.ActivityLogEntity
 import com.example.data.local.database.AuthorizedFolderEntity
 import com.example.data.local.database.CommandMessageEntity
@@ -21,6 +25,7 @@ import com.example.domain.model.DocAnswerResult
 import com.example.domain.model.DuplicateGroup
 import com.example.domain.model.ModelRuntimeState
 import com.example.domain.model.StorageBreakdownItem
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -107,6 +112,12 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
     val pipelineStage: StateFlow<AgentPipelineStage> = repo.pipelineStage
     val isScanning: StateFlow<Boolean> = repo.isScanning
     val activeScanMessage: StateFlow<String?> = repo.activeScanMessage
+    val scanProgress: StateFlow<ScanProgress?> = repo.scanProgress
+    val allFilesAccessGranted: StateFlow<Boolean> = repo.allFilesAccessGranted
+    val nativeDirListing: StateFlow<NativeDirListing?> = repo.nativeDirListing
+    val nativeSortOrder: StateFlow<FileSortOrder> = repo.nativeSortOrder
+
+    private var activeScanJob: Job? = null
 
     val duplicates: StateFlow<List<DuplicateGroup>> =
         repo.duplicateGroups.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -148,18 +159,72 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
         }
     }
 
-    fun scanAllFolders() {
+    fun refreshAllFilesAccess() {
         viewModelScope.launch {
+            repo.refreshAllFilesAccess()
+            refreshHardware()
+        }
+    }
+
+    fun browseNativeDir(path: String) {
+        viewModelScope.launch { repo.browseNativeDir(path) }
+    }
+
+    fun navigateUpNative() {
+        viewModelScope.launch { repo.navigateUpNative() }
+    }
+
+    fun setNativeSortOrder(order: FileSortOrder) {
+        viewModelScope.launch { repo.setNativeSortOrder(order) }
+    }
+
+    fun inspectAndExtractNativeEntry(entry: NativeDirEntry) {
+        if (entry.isDirectory) return
+        viewModelScope.launch {
+            _isBusyDoc.value = true
+            _docAnswer.value = null
+            val indexed = repo.ensureIndexedForNativeEntry(entry)
+            val existing = documents.value.find { it.fileId == indexed.id }
+            val doc = existing ?: repo.extractDocument(indexed)
+            _activeDocument.value = doc
+            _isBusyDoc.value = false
+        }
+    }
+
+    fun proposeRenameNative(entry: NativeDirEntry, newName: String) {
+        viewModelScope.launch {
+            repo.proposeRenameFromNative(entry, newName)
+            emitToast("Queued L3 rename proposal for approval.")
+        }
+    }
+
+    fun proposeDeleteNative(entry: NativeDirEntry) {
+        viewModelScope.launch {
+            repo.proposeDeleteFromNative(entry)
+            emitToast("Queued L4 delete confirmation in LOG > APPROVALS.")
+        }
+    }
+
+    fun scanAllFolders() {
+        if (activeScanJob?.isActive == true) return
+        activeScanJob = viewModelScope.launch {
             repo.scanAllFolders()
             refreshHardware()
         }
     }
 
     fun scanFolder(id: Long) {
-        viewModelScope.launch {
+        if (activeScanJob?.isActive == true) return
+        activeScanJob = viewModelScope.launch {
             repo.scanFolderById(id)
             refreshHardware()
         }
+    }
+
+    fun cancelScan() {
+        activeScanJob?.cancel()
+        activeScanJob = null
+        emitToast("Cancelling scan...")
     }
 
     fun inspectAndExtractFile(file: IndexedFileEntity) {
@@ -359,10 +424,12 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
                     sb.append(piece)
                     _smokeTestOutput.value = sb.toString()
                 }
+                val runtimeAfter = repo.modelState.value
                 val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000f
-                val tps = if (tokenCount > 0) tokenCount / sec else 0f
+                val tps = if (runtimeAfter.lastTokensPerSec > 0f) runtimeAfter.lastTokensPerSec else if (tokenCount > 0) tokenCount / sec else 0f
+                val ttftPart = if (runtimeAfter.lastTtftMs >= 0L) " · TTFT ${runtimeAfter.lastTtftMs}ms" else ""
                 val summary = if (tokenCount > 0) {
-                    "Smoke test OK: $tokenCount tokens (${String.format(java.util.Locale.US, "%.1f", tps)} tok/s)"
+                    "Smoke test OK: $tokenCount tokens (${String.format(java.util.Locale.US, "%.1f", tps)} tok/s$ttftPart)"
                 } else {
                     "Smoke test returned 0 tokens."
                 }

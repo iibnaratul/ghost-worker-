@@ -264,4 +264,89 @@ class GhostWorkerCoreTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun `native gen stats parser handles valid telemetry and malformed strings`() {
+        val parsed = com.example.core.ai.LlamaNativeBridge.parseGenStats(
+            "PHASE=DECODING|TOKENS=14|ELAPSED_MS=2100|TTFT_MS=640"
+        )
+        assertEquals("DECODING", parsed.phase)
+        assertEquals(14, parsed.tokens)
+        assertEquals(2100L, parsed.elapsedMs)
+        assertEquals(640L, parsed.ttftMs)
+
+        val fallback = com.example.core.ai.LlamaNativeBridge.parseGenStats("")
+        assertEquals("IDLE", fallback.phase)
+        assertEquals(0, fallback.tokens)
+        assertEquals(0L, fallback.elapsedMs)
+        assertEquals(-1L, fallback.ttftMs)
+        assertEquals(-12L, com.example.core.ai.LlamaNativeBridge.ERR_ABORTED)
+    }
+
+    @Test
+    fun `restricted android path helper flags Android data and obb only`() {
+        assertTrue(com.example.core.storage.AllFilesAccessHelper.isRestrictedAndroidPath("/storage/emulated/0/Android/data"))
+        assertTrue(com.example.core.storage.AllFilesAccessHelper.isRestrictedAndroidPath("/storage/emulated/0/Android/data/com.foo/files"))
+        assertTrue(com.example.core.storage.AllFilesAccessHelper.isRestrictedAndroidPath("/storage/emulated/0/Android/obb/com.bar"))
+        assertFalse(com.example.core.storage.AllFilesAccessHelper.isRestrictedAndroidPath("/storage/emulated/0/Download"))
+        assertFalse(com.example.core.storage.AllFilesAccessHelper.isRestrictedAndroidPath("/storage/emulated/0/Android/media"))
+    }
+
+    @Test
+    fun `guardian enforces managed file root boundary and blocks restricted or traversal paths`() {
+        val baseOp = PendingOperationEntity(
+            operationType = OperationType.RENAME.name,
+            permissionLevel = PermissionLevel.L3_EXEC.name,
+            status = OperationStatus.PENDING.name,
+            title = "Rename native file",
+            rationale = "test",
+            targetUri = "file:///storage/emulated/0/Download/report.pdf",
+            proposedValue = "clean_report.pdf",
+        )
+        // Disabled by default
+        assertFalse(GuardianSecurity.validateOperation(baseOp).allowed)
+
+        // Allowed when All Files Access enabled and strictly inside root
+        assertTrue(
+            GuardianSecurity.validateOperation(
+                op = baseOp,
+                allowManagedFilePaths = true,
+                allowedRootPrefix = "/storage/emulated/0",
+            ).allowed
+        )
+
+        // Blocked for sibling prefix collision (/00)
+        assertFalse(
+            GuardianSecurity.validateOperation(
+                op = baseOp.copy(targetUri = "file:///storage/emulated/00/Download/report.pdf"),
+                allowManagedFilePaths = true,
+                allowedRootPrefix = "/storage/emulated/0",
+            ).allowed
+        )
+
+        // Blocked for Android/data and Android/obb
+        assertFalse(
+            GuardianSecurity.validateOperation(
+                op = baseOp.copy(targetUri = "file:///storage/emulated/0/Android/data/com.app/file.txt"),
+                allowManagedFilePaths = true,
+                allowedRootPrefix = "/storage/emulated/0",
+            ).allowed
+        )
+        assertFalse(
+            GuardianSecurity.validateOperation(
+                op = baseOp.copy(targetUri = "file:///storage/emulated/0/Android/obb/com.game/main.obb"),
+                allowManagedFilePaths = true,
+                allowedRootPrefix = "/storage/emulated/0",
+            ).allowed
+        )
+
+        // Blocked for traversal in targetUri (raw and percent-encoded)
+        assertFalse(
+            GuardianSecurity.validateOperation(
+                op = baseOp.copy(targetUri = "file:///storage/emulated/0/Download/%2e%2e/secret.txt"),
+                allowManagedFilePaths = true,
+                allowedRootPrefix = "/storage/emulated/0",
+            ).allowed
+        )
+    }
 }

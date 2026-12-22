@@ -10,8 +10,14 @@ import com.example.core.common.Formatters
 import com.example.core.documents.DocumentExtractor
 import com.example.core.planner.AgentPlanner
 import com.example.core.security.GuardianSecurity
+import com.example.core.storage.AllFilesAccessHelper
 import com.example.core.storage.ExecutionOutcome
+import com.example.core.storage.FileSortOrder
+import com.example.core.storage.FullStorageScanner
+import com.example.core.storage.NativeDirEntry
+import com.example.core.storage.NativeDirListing
 import com.example.core.storage.SafFileScanner
+import com.example.core.storage.ScanProgress
 import com.example.core.worker.GhostNotifier
 import com.example.core.worker.GhostScanWorker
 import com.example.data.local.database.ActivityLogEntity
@@ -50,6 +56,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.OutputStreamWriter
 
 class GhostRepository(
@@ -60,6 +67,7 @@ class GhostRepository(
     val extractor: DocumentExtractor,
     val llmProvider: LocalLlmProvider,
     val planner: AgentPlanner,
+    val fullScanner: FullStorageScanner = FullStorageScanner(context, scanner),
 ) {
     private val folderDao = database.folderDao()
     private val fileDao = database.fileDao()
@@ -78,6 +86,18 @@ class GhostRepository(
 
     private val _activeScanMessage = MutableStateFlow<String?>(null)
     val activeScanMessage: StateFlow<String?> = _activeScanMessage.asStateFlow()
+
+    private val _scanProgress = MutableStateFlow<ScanProgress?>(null)
+    val scanProgress: StateFlow<ScanProgress?> = _scanProgress.asStateFlow()
+
+    private val _allFilesAccessGranted = MutableStateFlow(AllFilesAccessHelper.hasAllFilesAccess())
+    val allFilesAccessGranted: StateFlow<Boolean> = _allFilesAccessGranted.asStateFlow()
+
+    private val _nativeDirListing = MutableStateFlow<NativeDirListing?>(null)
+    val nativeDirListing: StateFlow<NativeDirListing?> = _nativeDirListing.asStateFlow()
+
+    private val _nativeSortOrder = MutableStateFlow(FileSortOrder.NAME)
+    val nativeSortOrder: StateFlow<FileSortOrder> = _nativeSortOrder.asStateFlow()
 
     val folders: Flow<List<AuthorizedFolderEntity>> = folderDao.observeAll()
     val files: Flow<List<IndexedFileEntity>> = fileDao.observeAll()
@@ -100,6 +120,7 @@ class GhostRepository(
     suspend fun initialize() = withContext(Dispatchers.IO) {
         recoverInterruptedScans()
         seedDefaultWorkflowsIfEmpty()
+        refreshAllFilesAccess()
         val prefs = preferences.prefsFlow.first()
         if (!prefs.modelUri.isNullOrBlank()) {
             llmProvider.configureModel(
@@ -109,6 +130,58 @@ class GhostRepository(
                 threads = prefs.threadCount,
             )
         }
+    }
+
+    suspend fun refreshAllFilesAccess() = withContext(Dispatchers.IO) {
+        val granted = AllFilesAccessHelper.hasAllFilesAccess()
+        _allFilesAccessGranted.value = granted
+        if (granted) {
+            val rootFile = AllFilesAccessHelper.sharedStorageRoot()
+            val rootUri = AllFilesAccessHelper.canonicalFileUri(rootFile)
+            val existing = folderDao.findByUri(rootUri)
+            if (existing == null) {
+                folderDao.insert(
+                    AuthorizedFolderEntity(
+                        treeUri = rootUri,
+                        displayName = "Internal Shared Storage",
+                    )
+                )
+                logEvent(
+                    AgentPipelineStage.PERCEIVE,
+                    LogSeverity.SECURITY,
+                    PermissionLevel.L0_READ,
+                    "GUARDIAN",
+                    "All Files Access (MANAGE_EXTERNAL_STORAGE) detected. Mounted shared storage root (${rootFile.absolutePath}). Android/data & Android/obb remain system-restricted."
+                )
+            }
+            if (_nativeDirListing.value == null) {
+                _nativeDirListing.value = fullScanner.listDirectory(rootFile, _nativeSortOrder.value)
+            }
+        } else {
+            _nativeDirListing.value = null
+        }
+    }
+
+    suspend fun browseNativeDir(path: String) = withContext(Dispatchers.IO) {
+        if (!AllFilesAccessHelper.hasAllFilesAccess()) {
+            _allFilesAccessGranted.value = false
+            return@withContext
+        }
+        val root = AllFilesAccessHelper.sharedStorageRoot()
+        val target = File(path)
+        if (!AllFilesAccessHelper.isInsideRoot(target, root)) return@withContext
+        _nativeDirListing.value = fullScanner.listDirectory(target, _nativeSortOrder.value)
+    }
+
+    suspend fun navigateUpNative() = withContext(Dispatchers.IO) {
+        val parent = _nativeDirListing.value?.parentPath ?: return@withContext
+        browseNativeDir(parent)
+    }
+
+    suspend fun setNativeSortOrder(order: FileSortOrder) = withContext(Dispatchers.IO) {
+        _nativeSortOrder.value = order
+        val current = _nativeDirListing.value?.currentPath ?: return@withContext
+        browseNativeDir(current)
     }
 
     private suspend fun seedDefaultWorkflowsIfEmpty() {
@@ -225,9 +298,11 @@ class GhostRepository(
     }
 
     suspend fun revokeFolder(folder: AuthorizedFolderEntity) = withContext(Dispatchers.IO) {
-        runCatching {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            context.contentResolver.releasePersistableUriPermission(Uri.parse(folder.treeUri), flags)
+        if (!folder.treeUri.startsWith("file://")) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.releasePersistableUriPermission(Uri.parse(folder.treeUri), flags)
+            }
         }
         fileDao.deleteByFolder(folder.id)
         folderDao.deleteById(folder.id)
@@ -236,7 +311,7 @@ class GhostRepository(
             LogSeverity.SECURITY,
             PermissionLevel.L4_RESTRICTED,
             "GUARDIAN",
-            "Revoked SAF folder '${folder.displayName}' and cleared its cached index."
+            "Removed storage root '${folder.displayName}' and cleared its cached index."
         )
     }
 
@@ -256,6 +331,7 @@ class GhostRepository(
             _activeScanMessage.value = "Scan complete: $totalDiscovered file(s) indexed."
         } finally {
             _isScanning.value = false
+            _scanProgress.value = null
             _pipelineStage.value = AgentPipelineStage.IDLE
         }
     }
@@ -268,6 +344,7 @@ class GhostRepository(
             scanFolderInternal(f, triggerLabel)
         } finally {
             _isScanning.value = false
+            _scanProgress.value = null
             _pipelineStage.value = AgentPipelineStage.IDLE
         }
     }
@@ -277,7 +354,29 @@ class GhostRepository(
         folderDao.setScanInProgress(folder.id, true)
         return try {
             val existing = fileDao.getByFolder(folder.id).associateBy { it.documentUri }
-            val result = scanner.scanFolder(folder, existing)
+            val result = if (folder.treeUri.startsWith("file://")) {
+                val nativeResult = fullScanner.scanNativeRoot(
+                    folder = folder,
+                    existingByUri = existing,
+                    onProgress = { progress ->
+                        _scanProgress.value = progress
+                        _activeScanMessage.value = "Scanning ${progress.rootName}: ${progress.scannedCount} files (${progress.currentPath})"
+                    },
+                )
+                val mergedByUri = existing + nativeResult.files.associateBy { it.documentUri }
+                val mediaResult = fullScanner.scanMediaStore(
+                    folderId = folder.id,
+                    existingByUri = mergedByUri,
+                )
+                val allDiscovered = nativeResult.files + mediaResult.files
+                nativeResult.copy(
+                    files = allDiscovered,
+                    newCount = nativeResult.newCount + mediaResult.newCount,
+                    errors = nativeResult.errors + mediaResult.errors,
+                )
+            } else {
+                scanner.scanFolder(folder, existing)
+            }
             fileDao.markFolderFilesMissing(folder.id)
             if (result.files.isNotEmpty()) {
                 fileDao.upsertAll(result.files)
@@ -302,6 +401,7 @@ class GhostRepository(
             result.files.size
         } catch (ce: CancellationException) {
             folderDao.setScanInProgress(folder.id, false)
+            _activeScanMessage.value = "Scan cancelled by user."
             throw ce
         } catch (e: Exception) {
             folderDao.markScanComplete(folder.id, System.currentTimeMillis(), 0, e.message)
@@ -456,8 +556,15 @@ class GhostRepository(
 
             _pipelineStage.value = AgentPipelineStage.VERIFY
             val strict = preferences.prefsFlow.first().strictApprovalMode
+            val allowManaged = AllFilesAccessHelper.hasAllFilesAccess()
+            val rootPrefix = AllFilesAccessHelper.sharedStorageRoot().absolutePath
             val validatedOps = outcome.proposedOperations.filter { op ->
-                val verdict = GuardianSecurity.validateOperation(op, strictMode = strict)
+                val verdict = GuardianSecurity.validateOperation(
+                    op = op,
+                    strictMode = strict,
+                    allowManagedFilePaths = allowManaged,
+                    allowedRootPrefix = rootPrefix,
+                )
                 if (!verdict.allowed) {
                     logEvent(
                         AgentPipelineStage.VERIFY,
@@ -505,9 +612,14 @@ class GhostRepository(
                 ?: return@withContext ExecutionOutcome(false, "Invalid operation type.")
             val prefs = preferences.prefsFlow.first()
 
-            val (exists, liveMod, liveSize) = if (op.targetUri != null) {
-                scanner.inspectLiveDocument(op.targetUri)
-            } else Triple(true, null, null)
+            val targetUri = op.targetUri
+            val isNativeTarget = targetUri?.startsWith("file://") == true
+            val isNativeSecondary = op.secondaryTargetUri?.startsWith("file://") == true
+            val (exists, liveMod, liveSize) = when {
+                targetUri == null -> Triple(true, null, null)
+                isNativeTarget -> fullScanner.inspectLiveNativeFile(targetUri)
+                else -> scanner.inspectLiveDocument(targetUri)
+            }
 
             val verdict = GuardianSecurity.validateOperation(
                 op = op,
@@ -515,6 +627,8 @@ class GhostRepository(
                 currentSizeBytes = liveSize,
                 fileStillExists = exists,
                 strictMode = prefs.strictApprovalMode,
+                allowManagedFilePaths = AllFilesAccessHelper.hasAllFilesAccess(),
+                allowedRootPrefix = AllFilesAccessHelper.sharedStorageRoot().absolutePath,
             )
 
             if (!verdict.allowed) {
@@ -544,27 +658,50 @@ class GhostRepository(
             _pipelineStage.value = AgentPipelineStage.EXECUTE
             val outcome = when (type) {
                 OperationType.RENAME -> {
-                    val res = scanner.renameDocument(op.targetUri.orEmpty(), op.proposedValue.orEmpty())
+                    val res = if (isNativeTarget) {
+                        fullScanner.renameNativeFile(targetUri.orEmpty(), op.proposedValue.orEmpty())
+                    } else {
+                        scanner.renameDocument(targetUri.orEmpty(), op.proposedValue.orEmpty())
+                    }
                     if (res.success && op.targetFileId != null) {
                         fileDao.updateFileName(op.targetFileId, Formatters.sanitizeFileName(op.proposedValue.orEmpty()))
                     }
                     res
                 }
-                OperationType.CREATE_FOLDER -> scanner.createFolder(op.secondaryTargetUri.orEmpty(), op.proposedValue.orEmpty())
-                OperationType.WRITE_REPORT, OperationType.SAVE_SUMMARY -> scanner.writeTextArtifact(
-                    treeUriString = op.secondaryTargetUri.orEmpty(),
-                    fileName = op.targetName ?: "ghost_report.md",
-                    content = op.proposedValue.orEmpty(),
-                    mimeType = "text/markdown",
-                )
+                OperationType.CREATE_FOLDER -> if (isNativeSecondary) {
+                    fullScanner.createNativeFolder(op.secondaryTargetUri.orEmpty(), op.proposedValue.orEmpty())
+                } else {
+                    scanner.createFolder(op.secondaryTargetUri.orEmpty(), op.proposedValue.orEmpty())
+                }
+                OperationType.WRITE_REPORT, OperationType.SAVE_SUMMARY -> if (isNativeSecondary) {
+                    fullScanner.writeNativeTextArtifact(
+                        parentUriString = op.secondaryTargetUri.orEmpty(),
+                        fileName = op.targetName ?: "ghost_report.md",
+                        content = op.proposedValue.orEmpty(),
+                    )
+                } else {
+                    scanner.writeTextArtifact(
+                        treeUriString = op.secondaryTargetUri.orEmpty(),
+                        fileName = op.targetName ?: "ghost_report.md",
+                        content = op.proposedValue.orEmpty(),
+                        mimeType = "text/markdown",
+                    )
+                }
                 OperationType.DELETE -> {
-                    val res = scanner.deleteDocument(op.targetUri.orEmpty())
+                    val res = if (isNativeTarget) {
+                        fullScanner.deleteNativeFile(targetUri.orEmpty())
+                    } else {
+                        scanner.deleteDocument(targetUri.orEmpty())
+                    }
                     if (res.success && op.targetFileId != null) {
                         fileDao.deleteById(op.targetFileId)
                     }
                     res
                 }
-                else -> ExecutionOutcome(false, "Operation ${type.name} is not supported directly under SAF.")
+                else -> ExecutionOutcome(false, "Operation ${type.name} is not supported directly under current scope.")
+            }
+            if (outcome.success && (isNativeTarget || isNativeSecondary)) {
+                _nativeDirListing.value?.currentPath?.let { browseNativeDir(it) }
             }
 
             operationDao.update(
@@ -611,14 +748,22 @@ class GhostRepository(
         val type = runCatching { OperationType.valueOf(op.operationType) }.getOrNull()
         val outcome = when (type) {
             OperationType.RENAME -> {
-                val res = scanner.renameDocument(op.targetUri.orEmpty(), op.rollbackToken)
+                val res = if (op.targetUri?.startsWith("file://") == true) {
+                    fullScanner.renameNativeFile(op.targetUri.orEmpty(), op.rollbackToken)
+                } else {
+                    scanner.renameDocument(op.targetUri.orEmpty(), op.rollbackToken)
+                }
                 if (res.success && op.targetFileId != null) {
                     fileDao.updateFileName(op.targetFileId, op.rollbackToken)
                 }
                 res
             }
             OperationType.CREATE_FOLDER, OperationType.WRITE_REPORT, OperationType.SAVE_SUMMARY -> {
-                scanner.deleteDocument(op.rollbackToken)
+                if (op.rollbackToken.startsWith("file://")) {
+                    fullScanner.deleteNativeFile(op.rollbackToken)
+                } else {
+                    scanner.deleteDocument(op.rollbackToken)
+                }
             }
             else -> ExecutionOutcome(false, "Rollback unavailable for ${op.operationType}.")
         }
@@ -690,6 +835,88 @@ class GhostRepository(
             "GUARDIAN",
             "Queued L4 RESTRICTED delete confirmation for '${file.name}'.",
         )
+    }
+
+    suspend fun proposeRenameFromNative(entry: NativeDirEntry, newName: String) {
+        val uri = AllFilesAccessHelper.canonicalFileUri(File(entry.path))
+        operationDao.insert(
+            PendingOperationEntity(
+                operationType = OperationType.RENAME.name,
+                permissionLevel = PermissionLevel.L3_EXEC.name,
+                status = OperationStatus.PENDING.name,
+                title = "Rename: ${entry.name}",
+                rationale = "User-requested rename → '$newName' under All Files Access. Zero silent overwrite.",
+                targetUri = uri,
+                targetName = entry.name,
+                expectedModifiedAt = entry.lastModified,
+                expectedSizeBytes = if (entry.isDirectory) null else entry.sizeBytes,
+                proposedValue = newName,
+                sourceCommand = "NATIVE BROWSER",
+            )
+        )
+        logEvent(
+            AgentPipelineStage.PLAN,
+            LogSeverity.INFO,
+            PermissionLevel.L2_PROPOSE,
+            "FILES",
+            "Queued L3 rename proposal '${entry.name}' → '$newName'.",
+        )
+    }
+
+    suspend fun proposeDeleteFromNative(entry: NativeDirEntry) {
+        val uri = AllFilesAccessHelper.canonicalFileUri(File(entry.path))
+        operationDao.insert(
+            PendingOperationEntity(
+                operationType = OperationType.DELETE.name,
+                permissionLevel = PermissionLevel.L4_RESTRICTED.name,
+                status = OperationStatus.PENDING.name,
+                title = "Delete: ${entry.name}",
+                rationale = "Permanent filesystem deletion requested. Requires explicit L4 double-confirmation.",
+                targetUri = uri,
+                targetName = entry.name,
+                expectedModifiedAt = entry.lastModified,
+                expectedSizeBytes = if (entry.isDirectory) null else entry.sizeBytes,
+                sourceCommand = "NATIVE BROWSER",
+            )
+        )
+        logEvent(
+            AgentPipelineStage.PLAN,
+            LogSeverity.SECURITY,
+            PermissionLevel.L4_RESTRICTED,
+            "GUARDIAN",
+            "Queued L4 RESTRICTED delete confirmation for '${entry.name}'.",
+        )
+    }
+
+    suspend fun ensureIndexedForNativeEntry(entry: NativeDirEntry): IndexedFileEntity = withContext(Dispatchers.IO) {
+        val root = AllFilesAccessHelper.sharedStorageRoot()
+        val rootUri = AllFilesAccessHelper.canonicalFileUri(root)
+        val folder = folderDao.findByUri(rootUri) ?: run {
+            val id = folderDao.insert(AuthorizedFolderEntity(treeUri = rootUri, displayName = "Internal Shared Storage"))
+            AuthorizedFolderEntity(id = id, treeUri = rootUri, displayName = "Internal Shared Storage")
+        }
+        val uriStr = AllFilesAccessHelper.canonicalFileUri(File(entry.path))
+        val existing = fileDao.getByFolder(folder.id).find { it.documentUri == uriStr }
+        if (existing != null) return@withContext existing
+        val rel = entry.path.removePrefix(root.absolutePath.trimEnd('/')).trimStart('/')
+        val category = scanner.classifyCategory(entry.extension, entry.mimeType)
+        val entity = IndexedFileEntity(
+            folderId = folder.id,
+            documentUri = uriStr,
+            name = entry.name,
+            relativePath = rel,
+            extension = entry.extension,
+            mimeType = entry.mimeType,
+            sizeBytes = entry.sizeBytes,
+            lastModified = entry.lastModified,
+            sha256 = null,
+            category = category.name,
+            suggestedName = scanner.suggestCleanFileName(entry.name, category, entry.lastModified),
+            suggestedFolder = category.suggestedFolder,
+            existsOnLastScan = true,
+        )
+        fileDao.upsertAll(listOf(entity))
+        fileDao.getByFolder(folder.id).find { it.documentUri == uriStr } ?: entity
     }
 
     private suspend fun evaluateFileCreatedWorkflows(newFiles: List<IndexedFileEntity>) {

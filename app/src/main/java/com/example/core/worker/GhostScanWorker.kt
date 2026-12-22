@@ -9,6 +9,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.GhostWorkerApplication
+import kotlinx.coroutines.flow.first
 import java.util.concurrent.TimeUnit
 
 /**
@@ -27,8 +28,29 @@ class GhostScanWorker(
     override suspend fun doWork(): Result {
         return try {
             val app = applicationContext as? GhostWorkerApplication ?: return Result.failure()
-            app.container.repository.recoverInterruptedScans()
-            app.container.repository.scanAllFolders(triggerLabel = "WATCHER_WORKMANAGER")
+            val repo = app.container.repository
+            repo.recoverInterruptedScans()
+            val notificationsEnabled = runCatching {
+                repo.preferences.prefsFlow.first().notificationsEnabled
+            }.getOrDefault(true)
+            if (notificationsEnabled) {
+                GhostNotifier.post(
+                    context = applicationContext,
+                    id = SCAN_NOTIFICATION_ID,
+                    title = "GHOST//WORKER · Background Scan",
+                    message = "Scanning authorized storage roots incrementally..."
+                )
+            }
+            repo.scanAllFolders(triggerLabel = "WATCHER_WORKMANAGER")
+            if (notificationsEnabled) {
+                val msg = repo.activeScanMessage.value ?: "Background scan complete."
+                GhostNotifier.post(
+                    context = applicationContext,
+                    id = SCAN_NOTIFICATION_ID,
+                    title = "GHOST//WORKER · Scan Complete",
+                    message = msg
+                )
+            }
             Result.success()
         } catch (_: Exception) {
             if (runAttemptCount < 2) Result.retry() else Result.failure()
@@ -38,6 +60,7 @@ class GhostScanWorker(
     companion object {
         private const val PERIODIC_WORK = "ghost_periodic_folder_scan"
         private const val ONETIME_WORK = "ghost_onetime_folder_scan"
+        private const val SCAN_NOTIFICATION_ID = 4401
 
         fun schedulePeriodic(context: Context, intervalMinutes: Int) {
             val minutes = intervalMinutes.coerceAtLeast(15).toLong()

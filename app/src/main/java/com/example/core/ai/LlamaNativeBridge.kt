@@ -27,7 +27,29 @@ object LlamaNativeBridge {
     const val ERR_UNSUPPORTED_TENSOR_TYPE = -9L
     const val ERR_MMAP_FAILED = -10L
     const val ERR_CORRUPT_GGUF = -11L
+    const val ERR_ABORTED = -12L
     const val ERR_NO_LLAMA_SOURCES = -100L
+
+    data class GenStats(
+        val phase: String = "IDLE",
+        val tokens: Int = 0,
+        val elapsedMs: Long = 0L,
+        val ttftMs: Long = -1L,
+    )
+
+    fun parseGenStats(raw: String): GenStats {
+        if (raw.isBlank()) return GenStats()
+        val map = raw.split('|').mapNotNull { part ->
+            val idx = part.indexOf('=')
+            if (idx > 0) part.substring(0, idx) to part.substring(idx + 1) else null
+        }.toMap()
+        return GenStats(
+            phase = map["PHASE"] ?: "IDLE",
+            tokens = map["TOKENS"]?.toIntOrNull() ?: 0,
+            elapsedMs = map["ELAPSED_MS"]?.toLongOrNull() ?: 0L,
+            ttftMs = map["TTFT_MS"]?.toLongOrNull() ?: -1L,
+        )
+    }
 
     data class LoadErrorInfo(
         val status: ModelRuntimeStatus,
@@ -140,4 +162,6 @@ object LlamaNativeBridge {
     external fun nativeGetLastLoadMode(): String
 
     external fun nativeGetLlamaVersion(): String
+
+    external fun nativeGetGenStats(handle: Long): String
 }

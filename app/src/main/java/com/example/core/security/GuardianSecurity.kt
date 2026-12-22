@@ -32,6 +32,8 @@ object GuardianSecurity {
         currentSizeBytes: Long? = null,
         fileStillExists: Boolean = true,
         strictMode: Boolean = true,
+        allowManagedFilePaths: Boolean = false,
+        allowedRootPrefix: String? = null,
     ): ValidationVerdict {
         val type = runCatching { OperationType.valueOf(op.operationType) }
             .getOrElse {
@@ -40,14 +42,25 @@ object GuardianSecurity {
 
         val level = type.defaultLevel
 
-        // Check URI scope — only SAF content:// URIs permitted
+        // Check URI scope — SAF content:// always permitted; file:// ONLY when All Files Access is granted and inside shared storage root
         val uri = op.targetUri ?: op.secondaryTargetUri
-        if (uri != null && !uri.startsWith("content://")) {
-            return ValidationVerdict(
-                allowed = false,
-                level = level,
-                reason = "Rejected non-SAF URI scheme. Only user-granted content:// documents are permitted."
-            )
+        if (uri != null) {
+            val isSaf = uri.startsWith("content://")
+            val rawPath = uri.removePrefix("file://").lowercase(java.util.Locale.US)
+            val rootNorm = allowedRootPrefix?.trimEnd('/')?.lowercase(java.util.Locale.US)
+            val isAllowedManagedFile = allowManagedFilePaths && uri.startsWith("file://") &&
+                rootNorm != null && (rawPath == rootNorm || rawPath.startsWith("$rootNorm/")) &&
+                !rawPath.contains("/android/data") &&
+                !rawPath.contains("/android/obb") &&
+                !rawPath.contains("..") &&
+                !rawPath.contains("%2e%2e")
+            if (!isSaf && !isAllowedManagedFile) {
+                return ValidationVerdict(
+                    allowed = false,
+                    level = level,
+                    reason = "Rejected unauthorized URI scheme/path. Only user-granted SAF content:// documents or permitted shared storage paths are allowed."
+                )
+            }
         }
 
         // Reject stale file references before mutating

@@ -1,13 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Strictly least-privilege permissions for offline local-first file intelligence -->
+    <!-- Notifications for WorkManager background scan progress and workflow alerts -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!--
-        Deliberately NO INTERNET permission: GHOST//WORKER operates offline-first.
-        Deliberately NO READ_EXTERNAL_STORAGE / MANAGE_EXTERNAL_STORAGE / READ_MEDIA_*:
-        All file access uses Android Storage Access Framework (SAF) user-selected trees.
+        All Files Access (ZArchiver-style native shared storage browsing & indexing).
+        Personal/sideloaded build: Google Play restricts MANAGE_EXTERNAL_STORAGE to
+        file-manager-category apps. SAF multi-folder fallback remains fully active
+        when this permission is not granted.
+    -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
+    <!--
+        Deliberately NO INTERNET permission: GHOST//WORKER operates strictly offline.
     -->
 
     <application

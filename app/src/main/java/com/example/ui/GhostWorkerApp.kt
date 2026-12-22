@@ -51,17 +51,23 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.storage.AllFilesAccessHelper
 import com.example.ui.components.ActivityScreen
 import com.example.ui.components.BrainScreen
 import com.example.ui.components.DocumentViewerSheet
@@ -103,6 +109,10 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     val pipelineStage by viewModel.pipelineStage.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
     val activeScanMessage by viewModel.activeScanMessage.collectAsStateWithLifecycle()
+    val scanProgress by viewModel.scanProgress.collectAsStateWithLifecycle()
+    val allFilesAccessGranted by viewModel.allFilesAccessGranted.collectAsStateWithLifecycle()
+    val nativeDirListing by viewModel.nativeDirListing.collectAsStateWithLifecycle()
+    val nativeSortOrder by viewModel.nativeSortOrder.collectAsStateWithLifecycle()
     val duplicates by viewModel.duplicates.collectAsStateWithLifecycle()
     val hardware by viewModel.hardware.collectAsStateWithLifecycle()
     val activeDocument by viewModel.activeDocument.collectAsStateWithLifecycle()
@@ -110,7 +120,27 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     val showModelSetup by viewModel.showModelSetup.collectAsStateWithLifecycle()
     val isBusyDoc by viewModel.isBusyDoc.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshAllFilesAccess()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val openAllFilesSettings: () -> Unit = {
+        runCatching {
+            context.startActivity(AllFilesAccessHelper.buildSettingsIntent(context))
+        }.onFailure {
+            runCatching { context.startActivity(AllFilesAccessHelper.buildFallbackSettingsIntent()) }
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.toast.collectLatest { message ->
@@ -277,6 +307,7 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     pipelineStage = pipelineStage,
                                     isScanning = isScanning,
                                     activeScanMessage = activeScanMessage,
+                                    allFilesAccessGranted = allFilesAccessGranted,
                                     modelState = modelState,
                                     userPrefs = userPrefs,
                                     folders = folders,
@@ -299,9 +330,21 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     files = files,
                                     duplicates = duplicates,
                                     isScanning = isScanning,
+                                    scanProgress = scanProgress,
+                                    allFilesAccessGranted = allFilesAccessGranted,
+                                    nativeDirListing = nativeDirListing,
+                                    nativeSortOrder = nativeSortOrder,
+                                    onRequestAllFilesAccess = openAllFilesSettings,
                                     onPickFolder = { folderPicker.launch(null) },
                                     onRevokeFolder = { viewModel.revokeFolder(it) },
                                     onScanAll = { viewModel.scanAllFolders() },
+                                    onCancelScan = { viewModel.cancelScan() },
+                                    onBrowseNativeDir = { viewModel.browseNativeDir(it) },
+                                    onNavigateUpNative = { viewModel.navigateUpNative() },
+                                    onSetNativeSort = { viewModel.setNativeSortOrder(it) },
+                                    onExtractNative = { viewModel.inspectAndExtractNativeEntry(it) },
+                                    onProposeRenameNative = { e, name -> viewModel.proposeRenameNative(e, name) },
+                                    onProposeDeleteNative = { viewModel.proposeDeleteNative(it) },
                                     onExtractFile = { viewModel.inspectAndExtractFile(it) },
                                     onProposeRename = { f, name -> viewModel.proposeRename(f, name) },
                                     onProposeDelete = { viewModel.proposeDelete(it) },

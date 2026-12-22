@@ -71,6 +71,7 @@ fun HomeScreen(
     pipelineStage: AgentPipelineStage,
     isScanning: Boolean,
     activeScanMessage: String?,
+    allFilesAccessGranted: Boolean,
     modelState: ModelRuntimeState,
     userPrefs: GhostUserPrefs,
     folders: List<AuthorizedFolderEntity>,
@@ -272,10 +273,11 @@ fun HomeScreen(
         }
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val lastScanTs = folders.mapNotNull { it.lastScanAt }.maxOrNull()
                 MetricReadout(
                     label = "FILES INDEXED",
                     value = fileCount.toString().padStart(2, '0'),
-                    subtext = "${folders.size} SAF folder(s)",
+                    subtext = "${folders.size} root(s) · ${if (allFilesAccessGranted) "ALL FILES" else "SAF ONLY"} · ${lastScanTs?.let { Formatters.shortTime(it) } ?: "never"}",
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigate(GhostTab.FILES) },
                 )
