@@ -26,7 +26,7 @@ PERCEIVE → UNDERSTAND → PLAN → VERIFY → EXECUTE → REMEMBER
 
 Because the cloud container lacks Android NDK/CMake, native compilation of `libghost_llama.so` is automated via GitHub Actions:
 
-1. Sets up **JDK 17**, **Android SDK**, **NDK r26+ (`26.3.11579264`)**, and **CMake `3.22.1`**.
+1. Sets up **JDK 21** (required for Robolectric SDK 36), **Android SDK**, **NDK r26+ (`26.3.11579264`)**, and **CMake `3.22.1`**.
 2. Shallow-clones `ggml-org/llama.cpp`.
 3. Runs `./gradlew :app:testDebugUnitTest`.
 4. Assembles the `arm64-v8a` debug APK with:

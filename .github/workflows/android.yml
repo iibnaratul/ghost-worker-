@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 env:
-  JAVA_VERSION: "17"
+  JAVA_VERSION: "21"
   NDK_VERSION: "26.3.11579264"
   CMAKE_VERSION: "3.22.1"
   LLAMA_CPP_REF: "master"
@@ -23,7 +23,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21 (required by Robolectric SDK 36 & AGP 9)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,6 +33,19 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools build-tools;35.0.0 platforms;android-35 ndk;${{ env.NDK_VERSION }} cmake;${{ env.CMAKE_VERSION }}"
+
+      - name: Restore debug.keystore for CI debug signing
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Decoded debug.keystore from debug.keystore.base64"
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated temporary CI debug.keystore"
+          fi
 
       - name: Clone llama.cpp (shallow)
         run: |
@@ -47,6 +60,12 @@ jobs:
 
       - name: Run unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Print failing test summary (if any)
+        if: failure()
+        run: |
+          echo "=== TEST XML RESULTS ==="
+          grep -rnE '<testsuite |<failure |<error ' app/build/test-results/testDebugUnitTest/ || true
 
       - name: Assemble debug APK with native llama.cpp (arm64-v8a)
         run: |
