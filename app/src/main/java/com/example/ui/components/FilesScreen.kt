@@ -1,0 +1,397 @@
+package com.example.ui.components
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.DriveFileRenameOutline
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.core.common.Formatters
+import com.example.data.local.database.AuthorizedFolderEntity
+import com.example.data.local.database.IndexedFileEntity
+import com.example.domain.model.DuplicateGroup
+import com.example.domain.model.FileCategory
+import com.example.ui.theme.DotMatrixDivider
+import com.example.ui.theme.GhostActionButton
+import com.example.ui.theme.GhostChipButton
+import com.example.ui.theme.GhostPanel
+import com.example.ui.theme.GlyphDim
+import com.example.ui.theme.GlyphGrey
+import com.example.ui.theme.GlyphWhite
+import com.example.ui.theme.HairlineBorder
+import com.example.ui.theme.SectionHeader
+import com.example.ui.theme.SignalAmber
+import com.example.ui.theme.SignalAmberDim
+import com.example.ui.theme.SignalBadge
+import com.example.ui.theme.SignalCyan
+import com.example.ui.theme.SignalCyanDim
+import com.example.ui.theme.SignalGreen
+import com.example.ui.theme.SignalRed
+import com.example.ui.theme.SignalRedDim
+import com.example.ui.theme.SurfacePanel
+
+@Composable
+fun FilesScreen(
+    folders: List<AuthorizedFolderEntity>,
+    files: List<IndexedFileEntity>,
+    duplicates: List<DuplicateGroup>,
+    isScanning: Boolean,
+    onPickFolder: () -> Unit,
+    onRevokeFolder: (AuthorizedFolderEntity) -> Unit,
+    onScanAll: () -> Unit,
+    onExtractFile: (IndexedFileEntity) -> Unit,
+    onProposeRename: (IndexedFileEntity, String) -> Unit,
+    onProposeDelete: (IndexedFileEntity) -> Unit,
+    onGenerateReport: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf("ALL") }
+    var showDuplicatesOnly by remember { mutableStateOf(false) }
+    var selectedFile by remember { mutableStateOf<IndexedFileEntity?>(null) }
+    var renameText by remember { mutableStateOf("") }
+
+    val duplicateIds = remember(duplicates) { duplicates.flatMap { it.fileIds }.toSet() }
+    val filteredFiles = remember(files, query, selectedFilter, showDuplicatesOnly, duplicateIds) {
+        files.filter { f ->
+            val matchQuery = query.isBlank() ||
+                f.name.contains(query, ignoreCase = true) ||
+                f.relativePath.contains(query, ignoreCase = true) ||
+                f.extension.contains(query, ignoreCase = true)
+            val matchCat = selectedFilter == "ALL" || f.category == selectedFilter
+            val matchDup = !showDuplicatesOnly || f.id in duplicateIds
+            matchQuery && matchCat && matchDup
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Authorized SAF Folders
+        item {
+            SectionHeader(title = "SAF AUTHORIZED FOLDERS", meta = "${folders.size} MOUNTED")
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GhostActionButton(
+                    label = "+ GRANT FOLDER",
+                    onClick = onPickFolder,
+                    primary = folders.isEmpty(),
+                    modifier = Modifier.weight(1f).testTag("files_grant_folder"),
+                )
+                GhostActionButton(
+                    label = if (isScanning) "SCANNING..." else "SCAN NOW",
+                    onClick = onScanAll,
+                    enabled = !isScanning && folders.isNotEmpty(),
+                    modifier = Modifier.weight(1f).testTag("files_scan_now"),
+                )
+            }
+        }
+
+        if (folders.isEmpty()) {
+            item {
+                GhostPanel {
+                    Text(stringResource(R.string.empty_folders_title), style = MaterialTheme.typography.labelLarge, color = SignalAmber)
+                    Spacer(Modifier.height(4.dp))
+                    Text(stringResource(R.string.empty_folders_hint), style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
+                }
+            }
+        } else {
+            items(folders, key = { "folder_${it.id}" }) { folder ->
+                GhostPanel(padding = 12.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = GlyphWhite, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(folder.displayName, style = MaterialTheme.typography.titleMedium, color = GlyphWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = "${folder.lastScanFileCount} files · ${folder.lastScanAt?.let { Formatters.dateTime(it) } ?: "Not scanned"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = GlyphGrey,
+                                )
+                            }
+                        }
+                        IconButton(onClick = { onRevokeFolder(folder) }) {
+                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "Revoke folder access", tint = SignalRed, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    folder.lastError?.let {
+                        Spacer(Modifier.height(4.dp))
+                        Text("ERR: $it", style = MaterialTheme.typography.labelSmall, color = SignalRed)
+                    }
+                }
+            }
+        }
+
+        // Duplicate Alert Summary
+        if (duplicates.isNotEmpty()) {
+            item {
+                val wasted = duplicates.sumOf { it.totalWastedBytes }
+                GhostPanel(
+                    borderColor = SignalAmber,
+                    backgroundColor = SignalAmberDim,
+                    padding = 12.dp,
+                    onClick = { showDuplicatesOnly = !showDuplicatesOnly },
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${duplicates.size} SHA-256 DUPLICATE CLUSTER(S)", style = MaterialTheme.typography.labelLarge, color = SignalAmber)
+                            Text("Reclaimable: ${Formatters.bytes(wasted)} · Tap to ${if (showDuplicatesOnly) "show all" else "filter"}", style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
+                        }
+                        SignalBadge(
+                            text = if (showDuplicatesOnly) "FILTER ON" else "VIEW",
+                            color = SignalAmber,
+                            backgroundColor = SurfacePanel,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Search & Category Filters
+        item {
+            DotMatrixDivider()
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Filter indexed files, extensions, paths...", style = MaterialTheme.typography.bodySmall, color = GlyphDim) },
+                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = GlyphGrey) },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.cd_clear_search), tint = GlyphGrey)
+                        }
+                    }
+                },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = GlyphWhite,
+                    unfocusedBorderColor = HairlineBorder,
+                    focusedTextColor = GlyphWhite,
+                    unfocusedTextColor = GlyphWhite,
+                    cursorColor = SignalRed,
+                ),
+                modifier = Modifier.fillMaxWidth().testTag("files_search_input"),
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                GhostChipButton(label = "ALL (${files.size})", selected = selectedFilter == "ALL", onClick = { selectedFilter = "ALL" })
+                FileCategory.entries.forEach { cat ->
+                    val count = files.count { it.category == cat.name }
+                    if (count > 0) {
+                        GhostChipButton(
+                            label = "${cat.label} ($count)",
+                            selected = selectedFilter == cat.name,
+                            onClick = { selectedFilter = cat.name },
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("${filteredFiles.size} RESULT(S)", style = MaterialTheme.typography.labelMedium, color = GlyphGrey)
+                if (files.isNotEmpty()) {
+                    TextButton(onClick = onGenerateReport) {
+                        Text("REPORT LARGEST →", style = MaterialTheme.typography.labelMedium, color = GlyphWhite)
+                    }
+                }
+            }
+        }
+
+        if (filteredFiles.isEmpty()) {
+            item {
+                GhostPanel {
+                    Text(
+                        text = if (files.isEmpty()) "No files indexed yet. Grant a folder and scan." else "No files match your filter.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GlyphGrey,
+                    )
+                }
+            }
+        } else {
+            items(filteredFiles, key = { it.id }) { file ->
+                val isDup = file.id in duplicateIds
+                GhostPanel(
+                    padding = 12.dp,
+                    borderColor = if (isDup) SignalAmber else HairlineBorder,
+                    onClick = {
+                        selectedFile = file
+                        renameText = file.suggestedName ?: file.name
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = file.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = GlyphWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${file.relativePath} · ${Formatters.bytes(file.sizeBytes)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = GlyphGrey,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SignalBadge(
+                                text = file.category,
+                                color = if (file.isExtracted) SignalGreen else GlyphGrey,
+                                backgroundColor = SurfacePanel,
+                            )
+                            if (isDup) {
+                                SignalBadge(text = "DUP", color = SignalAmber, backgroundColor = SignalAmberDim)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "SHA256: ${Formatters.shortHash(file.sha256)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = GlyphDim,
+                        )
+                        if (!file.suggestedName.isNullOrBlank()) {
+                            Text(
+                                text = "SUGGEST: ${file.suggestedName}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SignalCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // File Inspection & Safe Proposal Dialog
+    selectedFile?.let { file ->
+        AlertDialog(
+            onDismissRequest = { selectedFile = null },
+            containerColor = com.example.ui.theme.SurfaceVoid,
+            titleContentColor = GlyphWhite,
+            textContentColor = GlyphGrey,
+            title = {
+                Text(file.name, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("MIME: ${file.mimeType}\nSIZE: ${Formatters.bytes(file.sizeBytes)}\nMOD: ${Formatters.dateTime(file.lastModified)}\nFOLDER SUGGEST: ${file.suggestedFolder ?: "—"}", style = MaterialTheme.typography.bodySmall)
+                    Text("SHA-256: ${file.sha256 ?: "Not hashed (>128MB or unreadable)"}", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                    DotMatrixDivider()
+                    OutlinedTextField(
+                        value = renameText,
+                        onValueChange = { renameText = it },
+                        label = { Text("Proposed Rename (L3 Approval)", style = MaterialTheme.typography.labelSmall) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = GlyphWhite,
+                            unfocusedBorderColor = HairlineBorder,
+                            focusedTextColor = GlyphWhite,
+                            unfocusedTextColor = GlyphWhite,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        GhostActionButton(
+                            label = "ANALYZE DOC",
+                            onClick = {
+                                onExtractFile(file)
+                                selectedFile = null
+                            },
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        GhostActionButton(
+                            label = "QUEUE RENAME",
+                            onClick = {
+                                onProposeRename(file, renameText.trim())
+                                selectedFile = null
+                            },
+                            enabled = renameText.isNotBlank() && renameText.trim() != file.name,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    GhostActionButton(
+                        label = "QUEUE DELETE (L4 RESTRICTED)",
+                        onClick = {
+                            onProposeDelete(file)
+                            selectedFile = null
+                        },
+                        destructive = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { selectedFile = null }) {
+                    Text("CLOSE", color = GlyphWhite, style = MaterialTheme.typography.labelLarge)
+                }
+            },
+        )
+    }
+}

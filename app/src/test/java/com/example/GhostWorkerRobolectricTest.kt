@@ -1,0 +1,119 @@
+package com.example
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.core.ai.LocalLlamaProvider
+import com.example.core.documents.DocumentExtractor
+import com.example.core.storage.SafFileScanner
+import com.example.data.local.database.GhostDatabase
+import com.example.data.local.database.IndexedFileEntity
+import com.example.data.local.database.MemoryNoteEntity
+import com.example.data.local.database.WorkflowEntity
+import com.example.domain.model.ExtractionStatus
+import com.example.domain.model.FileCategory
+import com.example.domain.model.ModelRuntimeStatus
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class GhostWorkerRobolectricTest {
+
+    private lateinit var context: Context
+    private lateinit var db: GhostDatabase
+
+    @Before
+    fun setup() {
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, GhostDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+    }
+
+    @After
+    fun teardown() {
+        db.close()
+    }
+
+    @Test
+    fun `room backup export and restore round trip succeeds`() = runTest {
+        db.memoryNoteDao().insert(MemoryNoteEntity(title = "YouTube Research", content = "Outline notes", tagsCsv = "video,plan"))
+        db.workflowDao().insert(
+            WorkflowEntity(
+                name = "PDF Triage",
+                description = "Auto extract PDFs",
+                triggerType = "FILE_CREATED",
+                filterExtension = "pdf",
+                actionsPipe = "VALIDATE_FILE|EXTRACT_TEXT",
+            )
+        )
+        val json = db.exportBackupJson()
+        assertTrue(json.contains("ghostworker_backup_v1"))
+        assertTrue(json.contains("YouTube Research"))
+
+        val db2 = Room.inMemoryDatabaseBuilder(context, GhostDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val restored = db2.importBackupJson(json)
+            assertEquals(2, restored)
+            assertEquals(1, db2.memoryNoteDao().getAll().size)
+            assertEquals(1, db2.workflowDao().getAll().size)
+        } finally {
+            db2.close()
+        }
+    }
+
+    @Test
+    fun `saf scanner classifies categories and detects duplicates`() {
+        val scanner = SafFileScanner(context)
+        assertEquals(FileCategory.PDF, scanner.classifyCategory("pdf", "application/pdf"))
+        assertEquals(FileCategory.IMAGE, scanner.classifyCategory("png", "image/png"))
+        assertEquals(FileCategory.DATA, scanner.classifyCategory("gguf", "application/octet-stream"))
+
+        val a = IndexedFileEntity(
+            id = 1, folderId = 1, documentUri = "content://a", name = "a.bin", relativePath = "a.bin",
+            extension = "bin", mimeType = "application/octet-stream", sizeBytes = 4096, lastModified = 1L,
+            sha256 = "deadbeef", category = "OTHER", suggestedName = null, suggestedFolder = "Misc",
+        )
+        val b = a.copy(id = 2, documentUri = "content://b", name = "b.bin")
+        val c = a.copy(id = 3, documentUri = "content://c", name = "c.bin", sha256 = "cafebabe")
+        val groups = scanner.findDuplicateGroups(listOf(a, b, c))
+        assertEquals(1, groups.size)
+        assertEquals(4096L, groups.first().totalWastedBytes)
+    }
+
+    @Test
+    fun `document extractor detects encrypted pdf and extracts keywords dates entities`() {
+        val extractor = DocumentExtractor(context)
+        val encrypted = "%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj".toByteArray(Charsets.ISO_8859_1)
+        assertEquals(ExtractionStatus.ENCRYPTED, extractor.analyzePdfBytes(encrypted).status)
+
+        val text = "Cybersecurity audit report dated 2026-12-22 for Alice Mercer. Budget $4,500.00. Contact security@example.org for cybersecurity review."
+        val res = extractor.analyzePlainText(text)
+        assertEquals(ExtractionStatus.EXTRACTED, res.status)
+        assertTrue(res.keywords.contains("cybersecurity"))
+        assertTrue(res.dates.contains("2026-12-22"))
+        assertTrue(res.entities.any { it.contains("security@example.org") })
+        assertTrue(res.entities.any { it.contains("$4,500.00") })
+    }
+
+    @Test
+    fun `local llama provider reports honest bilingual error without fake output`() = runTest {
+        val provider = LocalLlamaProvider(context)
+        val st = provider.state.value
+        assertEquals(ModelRuntimeStatus.MISSING_NATIVE_LIB, st.status)
+        assertTrue(st.statusDetail.contains("libghost_llama.so"))
+        assertTrue(st.statusDetailBn.contains("libghost_llama.so"))
+        val loadResult = provider.loadModel()
+        assertTrue(loadResult.isFailure)
+    }
+}

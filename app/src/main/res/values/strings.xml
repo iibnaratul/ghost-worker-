@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">GHOST//WORKER</string>
+    <string name="tagline">YOUR DEVICE. YOUR DATA. YOUR AGENT.</string>
+    <string name="nav_home">HOME</string>
+    <string name="nav_files">FILES</string>
+    <string name="nav_brain">BRAIN</string>
+    <string name="nav_workflows">FLOWS</string>
+    <string name="nav_memory">MEMORY</string>
+    <string name="nav_activity">LOG</string>
+    <string name="nav_settings">CONFIG</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_menu">Open menu</string>
+    <string name="cd_status_indicator">Agent status indicator</string>
+    <string name="cd_send_command">Execute natural language command</string>
+    <string name="cd_cancel_inference">Cancel active inference</string>
+    <string name="cd_pick_folder">Grant folder access via Storage Access Framework</string>
+    <string name="cd_pick_model">Select local GGUF model file</string>
+    <string name="cd_scan_now">Scan authorized folders now</string>
+    <string name="cd_approve_action">Approve pending operation</string>
+    <string name="cd_reject_action">Reject pending operation</string>
+    <string name="cd_rollback_action">Rollback executed operation</string>
+    <string name="cd_run_workflow">Execute workflow</string>
+    <string name="cd_add_workflow">Create workflow</string>
+    <string name="cd_delete_item">Delete entry</string>
+    <string name="cd_clear_search">Clear search query</string>
+    <string name="notification_channel_name">GHOST//WORKER Automation</string>
+    <string name="notification_channel_desc">Local folder scan and workflow execution alerts</string>
+    <string name="empty_folders_title">NO AUTHORIZED FOLDERS</string>
+    <string name="empty_folders_hint">Grant scoped Storage Access Framework access to begin indexing files offline.</string>
+    <string name="empty_approvals_title">QUEUE CLEAR</string>
+    <string name="empty_approvals_hint">No Level 3/4 operations awaiting approval.</string>
+    <string name="empty_memory_title">MEMORY EMPTY</string>
+    <string name="empty_memory_hint">Indexed metadata, document intelligence, and execution logs stay strictly on-device.</string>
+    <string name="model_missing_title">GGUF MODEL NOT MOUNTED</string>
+    <string name="model_native_unavailable">NATIVE LIB (libghost_llama.so) NOT BUNDLED</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "GHOST//WORKER",
+  "description": "Local-first offline Android autonomous file-intelligence agent with deterministic workflows, document extraction, SAF monitoring, Room memory, and llama.cpp GGUF inference bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
