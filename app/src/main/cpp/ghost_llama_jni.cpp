@@ -54,50 +54,42 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
         return -1L;
     }
 
-    try {
-        llama_backend_init();
+    llama_backend_init();
 
-        llama_model_params mparams = llama_model_default_params();
-        mparams.use_mmap = true;
-        llama_model* model = llama_model_load_from_file(target_path.c_str(), mparams);
-        if (!model) {
-            LOGE("llama_model_load_from_file failed for %s", target_path.c_str());
-            return -1L;
-        }
-
-        uint32_t safe_ctx = static_cast<uint32_t>(contextLength >= 256 ? contextLength : 2048);
-        int32_t safe_threads = static_cast<int32_t>(threads >= 1 ? threads : 4);
-
-        llama_context_params cparams = llama_context_default_params();
-        cparams.n_ctx = safe_ctx;
-        cparams.n_threads = safe_threads;
-        cparams.n_threads_batch = safe_threads;
-
-        llama_context* ctx = llama_init_from_model(model, cparams);
-        if (!ctx) {
-            LOGE("llama_init_from_model failed (ctx=%u) — likely OOM", safe_ctx);
-            llama_model_free(model);
-            return -2L;
-        }
-
-        auto* session = new (std::nothrow) GhostSession();
-        if (!session) {
-            llama_free(ctx);
-            llama_model_free(model);
-            return -2L;
-        }
-        session->model = model;
-        session->ctx = ctx;
-        session->n_ctx = safe_ctx;
-        LOGI("Loaded GGUF session ctx=%u threads=%d", safe_ctx, safe_threads);
-        return reinterpret_cast<jlong>(session);
-    } catch (const std::bad_alloc&) {
-        LOGE("std::bad_alloc during nativeLoadModel");
-        return -2L;
-    } catch (...) {
-        LOGE("Unhandled C++ exception during nativeLoadModel");
+    llama_model_params mparams = llama_model_default_params();
+    mparams.use_mmap = true;
+    llama_model* model = llama_model_load_from_file(target_path.c_str(), mparams);
+    if (!model) {
+        LOGE("llama_model_load_from_file failed for %s", target_path.c_str());
         return -1L;
     }
+
+    uint32_t safe_ctx = static_cast<uint32_t>(contextLength >= 256 ? contextLength : 2048);
+    int32_t safe_threads = static_cast<int32_t>(threads >= 1 ? threads : 4);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = safe_ctx;
+    cparams.n_threads = safe_threads;
+    cparams.n_threads_batch = safe_threads;
+
+    llama_context* ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        LOGE("llama_init_from_model failed (ctx=%u) — likely OOM", safe_ctx);
+        llama_model_free(model);
+        return -2L;
+    }
+
+    auto* session = new (std::nothrow) GhostSession();
+    if (!session) {
+        llama_free(ctx);
+        llama_model_free(model);
+        return -2L;
+    }
+    session->model = model;
+    session->ctx = ctx;
+    session->n_ctx = safe_ctx;
+    LOGI("Loaded GGUF session ctx=%u threads=%d", safe_ctx, safe_threads);
+    return reinterpret_cast<jlong>(session);
 #else
     (void) env; (void) fd; (void) modelPath; (void) contextLength; (void) threads;
     LOGE("Compiled without LLAMA_CPP_DIR; nativeLoadModel unavailable.");
