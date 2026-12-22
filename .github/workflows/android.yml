@@ -69,10 +69,19 @@ jobs:
 
       - name: Assemble debug APK with native llama.cpp (arm64-v8a)
         run: |
+          set -o pipefail
           ./gradlew :app:assembleDebug \
             -PGHOST_BUILD_NATIVE=true \
             -PLLAMA_CPP_DIR="${LLAMA_CPP_DIR}" \
-            --stacktrace
+            --stacktrace 2>&1 | tee /tmp/native-build.log
+
+      - name: Print native compile errors (if any)
+        if: failure()
+        run: |
+          if [ -f /tmp/native-build.log ]; then
+            echo "=== NATIVE COMPILE ERROR SUMMARY ==="
+            grep -nE "error:|fatal error:|FAILED:" /tmp/native-build.log | tail -n 40 || true
+          fi
 
       - name: Verify libghost_llama.so is bundled in APK (fail loudly if missing)
         run: |

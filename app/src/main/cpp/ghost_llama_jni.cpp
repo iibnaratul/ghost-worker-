@@ -18,7 +18,7 @@
 //  -1   : Model load failed (missing/corrupted GGUF or unreadable fd)
 //  -2   : Context creation failed (likely insufficient RAM / OOM)
 //  -3   : Prompt exceeds configured context window
-//  -4   : llama_decode failed during prompt or token step
+//  -4   : llama_process failed during prompt or token step
 //  -5   : Missing TokenCallback.onToken method
 //  -6   : Invalid session handle
 //  -100 : Compiled without llama.cpp sources
@@ -57,7 +57,7 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap = true;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     llama_model* model = llama_model_load_from_file(target_path.c_str(), mparams);
     if (!model) {
         LOGE("llama_model_load_from_file failed for %s", target_path.c_str());
@@ -155,15 +155,54 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
 
     llama_memory_clear(llama_get_memory(session->ctx), true);
 
-    llama_batch batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
-    if (llama_decode(session->ctx, batch) != 0) {
-        LOGE("llama_decode failed on prompt batch");
-        return -4;
+    llama_batch_ext* batch = llama_batch_ext_init(session->ctx);
+    if (!batch) {
+        LOGE("llama_batch_ext_init failed");
+        return -2;
+    }
+
+    const uint32_t max_batch_u = llama_n_batch(session->ctx);
+    const int32_t max_batch = (max_batch_u > 0) ? static_cast<int32_t>(max_batch_u) : 512;
+
+    llama_pos cur_pos = 0;
+    for (int32_t offset = 0; offset < n_tokens; offset += max_batch) {
+        if (session->cancel_requested.load()) {
+            LOGI("Inference cancelled during prompt prefill at offset=%d.", offset);
+            llama_batch_ext_free(batch);
+            return 0;
+        }
+        int32_t chunk = n_tokens - offset;
+        if (chunk > max_batch) chunk = max_batch;
+
+        llama_batch_ext_clear(batch);
+        for (int32_t j = 0; j < chunk; ++j) {
+            int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[static_cast<size_t>(offset + j)]);
+            if (idx < 0) {
+                LOGE("llama_batch_ext_add_token failed on prompt offset=%d j=%d", offset, j);
+                llama_batch_ext_free(batch);
+                return -4;
+            }
+            llama_pos pos = cur_pos + j;
+            llama_batch_ext_set_pos(batch, idx, &pos);
+            if (offset + j == n_tokens - 1) {
+                llama_batch_ext_set_output_logits(batch, idx, true);
+            }
+        }
+        cur_pos += chunk;
+
+        if (llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            LOGE("llama_process failed on prompt chunk offset=%d", offset);
+            llama_batch_ext_free(batch);
+            return -4;
+        }
     }
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
-    if (!smpl) return -2;
+    if (!smpl) {
+        llama_batch_ext_free(batch);
+        return -2;
+    }
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature >= 0.0f ? temperature : 0.2f));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
@@ -197,15 +236,27 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
         }
         generated++;
 
-        llama_batch next = llama_batch_get_one(&new_token, 1);
-        if (llama_decode(session->ctx, next) != 0) {
-            LOGE("llama_decode failed on token step %d", i);
+        llama_batch_ext_clear(batch);
+        int32_t next_idx = llama_batch_ext_add_token(batch, 0, new_token);
+        if (next_idx < 0) {
+            LOGE("llama_batch_ext_add_token failed on token step %d", i);
             llama_sampler_free(smpl);
+            llama_batch_ext_free(batch);
+            return -4;
+        }
+        llama_pos next_pos = cur_pos++;
+        llama_batch_ext_set_pos(batch, next_idx, &next_pos);
+        llama_batch_ext_set_output_logits(batch, next_idx, true);
+        if (llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            LOGE("llama_process failed on token step %d", i);
+            llama_sampler_free(smpl);
+            llama_batch_ext_free(batch);
             return -4;
         }
     }
 
     llama_sampler_free(smpl);
+    llama_batch_ext_free(batch);
     return generated;
 #else
     (void) env; (void) handle; (void) prompt; (void) maxTokens; (void) temperature; (void) callback;
