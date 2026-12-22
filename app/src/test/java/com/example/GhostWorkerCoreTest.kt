@@ -195,5 +195,73 @@ class GhostWorkerCoreTest {
         val est = LocalLlamaProvider.estimateRamBytes(1_200_000_000L, 2048)
         assertTrue(est > 1_200_000_000L)
         assertTrue(est < 3_000_000_000L)
+
+        // Real-device SmolLM2 360M (233.9 MB) must pass 2.6 GB available RAM at both ctx=1024 and ctx=2048
+        val smolSize = 245_261_926L
+        val est1024 = LocalLlamaProvider.estimateRamBytes(smolSize, 1024)
+        val est2048 = LocalLlamaProvider.estimateRamBytes(smolSize, 2048)
+        val avail = (2.6 * 1024 * 1024 * 1024).toLong()
+        assertTrue(est1024 < est2048)
+        assertTrue(est1024 < avail)
+        assertTrue(est2048 < avail)
+    }
+
+    @Test
+    fun `native load error mapper distinguishes every documented code and reports unexpected hex`() {
+        val archErr = com.example.core.ai.LlamaNativeBridge.describeLoadError(
+            com.example.core.ai.LlamaNativeBridge.ERR_UNSUPPORTED_ARCH, 1024, "mystery_arch", "llama.cpp abc123"
+        )
+        assertTrue(archErr.detailEn.contains("mystery_arch"))
+        assertTrue(archErr.detailEn.contains("llama.cpp abc123"))
+
+        val mmapErr = com.example.core.ai.LlamaNativeBridge.describeLoadError(
+            com.example.core.ai.LlamaNativeBridge.ERR_MMAP_FAILED, 1024, "llama", "llama.cpp abc123"
+        )
+        assertTrue(mmapErr.detailEn.contains("mmap", ignoreCase = true))
+
+        val ioErr = com.example.core.ai.LlamaNativeBridge.describeLoadError(
+            com.example.core.ai.LlamaNativeBridge.ERR_IO_OR_PERMISSION, 1024, "llama", "llama.cpp abc123"
+        )
+        assertEquals(com.example.domain.model.ModelRuntimeStatus.MISSING_MODEL, ioErr.status)
+
+        val verErr = com.example.core.ai.LlamaNativeBridge.describeLoadError(
+            com.example.core.ai.LlamaNativeBridge.ERR_UNSUPPORTED_GGUF_VERSION, 1024, "llama", "llama.cpp abc123"
+        )
+        assertTrue(verErr.detailEn.contains("version", ignoreCase = true))
+
+        val tensorErr = com.example.core.ai.LlamaNativeBridge.describeLoadError(
+            com.example.core.ai.LlamaNativeBridge.ERR_UNSUPPORTED_TENSOR_TYPE, 1024, "llama", "llama.cpp abc123"
+        )
+        assertTrue(tensorErr.detailEn.contains("tensor", ignoreCase = true))
+
+        // Exact ARM64 0xB4 tagged pointer observed on Nothing Phone 3a must never be masked as "refused model"
+        val taggedPtrErr = com.example.core.ai.LlamaNativeBridge.describeLoadError(
+            -5476376660444303152L, 1024, "llama", "llama.cpp abc123"
+        )
+        assertTrue(taggedPtrErr.detailEn.contains("0xb400007141fa30d0"))
+        assertTrue(taggedPtrErr.detailEn.contains("Unexpected", ignoreCase = true))
+    }
+
+    @Test
+    fun `architecture compatibility helper recognizes llama qwen3 and flags unknown`() {
+        assertTrue(GgufHeaderParser.isKnownSupportedArchitecture("llama"))
+        assertTrue(GgufHeaderParser.isKnownSupportedArchitecture("qwen3"))
+        assertTrue(GgufHeaderParser.isKnownSupportedArchitecture("smollm2"))
+        assertTrue(GgufHeaderParser.isKnownSupportedArchitecture(""))
+        assertFalse(GgufHeaderParser.isKnownSupportedArchitecture("future_unreleased_arch_v9"))
+    }
+
+    @Test
+    fun `sha256 helper computes exact digest for integrity verification`() {
+        val tmp = java.io.File.createTempFile("ghost_sha_test", ".bin")
+        try {
+            tmp.writeText("abc")
+            assertEquals(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                LocalLlamaProvider.computeSha256Hex(tmp),
+            )
+        } finally {
+            tmp.delete()
+        }
     }
 }

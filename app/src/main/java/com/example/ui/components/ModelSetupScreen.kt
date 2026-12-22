@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.core.ai.GgufHeaderParser
 import com.example.core.common.Formatters
 import com.example.domain.model.DeviceHardwareSnapshot
 import com.example.domain.model.ModelRuntimeState
@@ -45,15 +46,20 @@ import com.example.ui.theme.SignalCyan
 import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.SignalRed
 import com.example.ui.theme.SurfacePanel
+import java.util.Locale
 
 @Composable
 fun ModelSetupScreen(
     modelState: ModelRuntimeState,
     hardware: DeviceHardwareSnapshot,
+    smokeTestOutput: String = "",
+    smokeTestRunning: Boolean = false,
     onPickModel: () -> Unit,
     onCopyInternal: () -> Unit,
     onLoadModel: () -> Unit,
     onUnloadModel: () -> Unit,
+    onRunSmokeTest: () -> Unit = {},
+    onCancelInference: () -> Unit = {},
     onClose: () -> Unit,
 ) {
     BackHandler { onClose() }
@@ -77,9 +83,9 @@ fun ModelSetupScreen(
             }
             Text("MODEL // INSTALL & VERIFY", style = MaterialTheme.typography.headlineSmall, color = GlyphWhite, modifier = Modifier.weight(1f))
             val statusColor = when (modelState.status) {
-                ModelRuntimeStatus.READY_LOADED -> SignalGreen
+                ModelRuntimeStatus.READY_LOADED, ModelRuntimeStatus.GENERATING -> SignalGreen
                 ModelRuntimeStatus.READY_UNLOADED -> SignalCyan
-                ModelRuntimeStatus.MISSING_NATIVE_LIB, ModelRuntimeStatus.UNCONFIGURED -> SignalAmber
+                ModelRuntimeStatus.MISSING_NATIVE_LIB, ModelRuntimeStatus.UNCONFIGURED, ModelRuntimeStatus.LOADING -> SignalAmber
                 else -> SignalRed
             }
             SignalBadge(text = modelState.status.label, color = statusColor, backgroundColor = SurfacePanel, modifier = Modifier.padding(end = 10.dp))
@@ -94,9 +100,9 @@ fun ModelSetupScreen(
         ) {
             // Bilingual Live Status Panel
             val borderColor = when (modelState.status) {
-                ModelRuntimeStatus.READY_LOADED -> SignalGreen
+                ModelRuntimeStatus.READY_LOADED, ModelRuntimeStatus.GENERATING -> SignalGreen
                 ModelRuntimeStatus.READY_UNLOADED -> SignalCyan
-                ModelRuntimeStatus.MISSING_NATIVE_LIB -> SignalAmber
+                ModelRuntimeStatus.MISSING_NATIVE_LIB, ModelRuntimeStatus.LOADING -> SignalAmber
                 else -> SignalRed
             }
             GhostPanel(borderColor = borderColor) {
@@ -105,6 +111,19 @@ fun ModelSetupScreen(
                 Text(modelState.statusDetail, style = MaterialTheme.typography.bodySmall, color = GlyphWhite)
                 Spacer(Modifier.height(4.dp))
                 Text(modelState.statusDetailBn, style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
+                if (modelState.llamaVersion.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    InfoRow("LLAMA.CPP BUILD", modelState.llamaVersion)
+                }
+                if (modelState.loadModeLabel.isNotBlank()) {
+                    InfoRow("LOAD MODE", modelState.loadModeLabel.uppercase())
+                }
+                if (modelState.ramCheckSummary.isNotBlank()) {
+                    InfoRow("RAM CHECK", modelState.ramCheckSummary)
+                }
+                if (modelState.lastTokensPerSec > 0f) {
+                    InfoRow("MEASURED SPEED", "${String.format(Locale.US, "%.1f", modelState.lastTokensPerSec)} tok/s")
+                }
                 if (modelState.copyProgressPercent != null) {
                     Spacer(Modifier.height(10.dp))
                     Text("COPYING TO APP STORAGE: ${modelState.copyProgressPercent}%", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
@@ -115,6 +134,55 @@ fun ModelSetupScreen(
                         color = SignalCyan,
                         trackColor = HairlineBorder,
                     )
+                }
+            }
+
+            // Native llama.cpp log ring buffer (bilingual label, visible on-device without adb)
+            if (modelState.nativeLogTail.isNotBlank()) {
+                GhostPanel(borderColor = if (modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING) HairlineBorder else SignalAmber) {
+                    SectionHeader(title = "LLAMA.CPP NATIVE LOG", meta = "নেটিভ লগ")
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = modelState.nativeLogTail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GlyphGrey,
+                    )
+                }
+            }
+
+            // On-device streaming smoke test (only when loaded or generating)
+            if (modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING || smokeTestOutput.isNotBlank()) {
+                GhostPanel(borderColor = if (smokeTestRunning) SignalCyan else SignalGreen) {
+                    SectionHeader(
+                        title = "STREAMING SMOKE TEST",
+                        meta = if (smokeTestRunning) "RUNNING" else if (modelState.lastTokensPerSec > 0f) "${String.format(Locale.US, "%.1f", modelState.lastTokensPerSec)} TOK/S" else "REAL GEN",
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Prompt: \"Answer in one short sentence: What is 2 + 2?\" (max 48 tokens, temp 0.0)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GlyphDim,
+                    )
+                    if (smokeTestOutput.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(smokeTestOutput, style = MaterialTheme.typography.bodySmall, color = GlyphWhite)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (smokeTestRunning) {
+                        GhostActionButton(
+                            label = "CANCEL GENERATION",
+                            onClick = onCancelInference,
+                            destructive = true,
+                            modifier = Modifier.fillMaxWidth().testTag("model_setup_smoke_cancel"),
+                        )
+                    } else if (modelState.status == ModelRuntimeStatus.READY_LOADED) {
+                        GhostActionButton(
+                            label = "RUN SMOKE TEST (STREAM)",
+                            onClick = onRunSmokeTest,
+                            primary = true,
+                            modifier = Modifier.fillMaxWidth().testTag("model_setup_smoke_run"),
+                        )
+                    }
                 }
             }
 
@@ -131,14 +199,20 @@ fun ModelSetupScreen(
                 } else if (!header.isValid) {
                     Text("INVALID: ${header.error}", style = MaterialTheme.typography.bodySmall, color = SignalRed)
                 } else {
+                    val archSupported = GgufHeaderParser.isKnownSupportedArchitecture(header.architecture)
                     InfoRow("FILE NAME", modelState.modelDisplayName ?: "—")
                     InfoRow("MODEL NAME", header.modelName.ifBlank { "not specified in header" })
-                    InfoRow("ARCHITECTURE", header.architecture.ifBlank { "unknown" })
+                    InfoRow("ARCHITECTURE", header.architecture.ifBlank { "unknown" } + if (!archSupported) " (UNRECOGNIZED)" else "")
                     InfoRow("QUANTIZATION", header.quantization.ifBlank { "unspecified" })
                     InfoRow("SIZE LABEL", header.sizeLabel.ifBlank { "—" })
                     InfoRow("GGUF VERSION", "v${header.version} (${header.tensorCount} tensors · ${header.kvCount} KV)")
                     InfoRow("FILE SIZE", Formatters.bytes(header.fileSizeBytes))
-                    InfoRow("STORAGE MODE", if (modelState.isCopiedInternal) "APP-PRIVATE COPY" else "SAF REFERENCE")
+                    InfoRow("STORAGE MODE", modelState.storageModeLabel.ifBlank { if (modelState.isCopiedInternal) "APP-PRIVATE COPY" else "SAF FD (/proc/self/fd)" })
+                    if (modelState.modelSha256Short.isNotBlank()) {
+                        val verifyTag = if (modelState.copyVerified == true) " · OK" else if (modelState.copyVerified == false) " · MISMATCH" else ""
+                        InfoRow("COPY SHA-256", "${modelState.modelSha256Short}$verifyTag")
+                    }
+                    InfoRow("CONTEXT / THREADS", "ctx=${modelState.contextLength} · thr=${modelState.threadCount}")
                     InfoRow("EST. RAM NEEDED", Formatters.bytes(modelState.estimatedRamBytes))
                     InfoRow("AVAILABLE RAM", Formatters.bytes(hardware.availableRamBytes))
                 }
@@ -159,31 +233,30 @@ fun ModelSetupScreen(
                 }
                 if (header?.isValid == true && modelState.nativeLibraryLoaded) {
                     Spacer(Modifier.height(8.dp))
-                    if (modelState.status == ModelRuntimeStatus.READY_LOADED) {
+                    if (modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING) {
                         GhostActionButton(label = "UNLOAD FROM RAM", onClick = onUnloadModel, destructive = true, modifier = Modifier.fillMaxWidth())
                     } else {
-                        GhostActionButton(label = "LOAD INTO RAM (LAZY)", onClick = onLoadModel, primary = true, modifier = Modifier.fillMaxWidth())
+                        GhostActionButton(label = "LOAD INTO RAM (LAZY)", onClick = onLoadModel, primary = true, modifier = Modifier.fillMaxWidth().testTag("model_setup_load"))
                     }
                 }
             }
 
             DotMatrixDivider()
 
-            // Qwen3-1.7B-Instruct Q4_K_M Placement Guide
+            // Model Placement Guide
             GhostPanel {
-                SectionHeader(title = "QWEN3-1.7B-INSTRUCT Q4_K_M GUIDE", meta = "OFFLINE")
+                SectionHeader(title = "LOCAL GGUF PLACEMENT GUIDE", meta = "OFFLINE")
                 Spacer(Modifier.height(8.dp))
-                InfoRow("RECOMMENDED FILE", "Qwen3-1.7B-Instruct-Q4_K_M.gguf")
-                InfoRow("EXPECTED SIZE", "~1.1 GB – 1.2 GB")
-                InfoRow("FREE STORAGE NEEDED", "≥ 2.5 GB (copy + headroom)")
-                InfoRow("EST. RAM USAGE", "~1.5 GB – 1.9 GB (ctx 2048)")
-                InfoRow("RECOMMENDED PATH", "Download/ or Documents/Models/")
+                InfoRow("SMALL TEST MODEL", "SmolLM2-360M-Instruct-Q4_K_M.gguf")
+                InfoRow("RECOMMENDED MODEL", "Qwen3-1.7B-Instruct-Q4_K_M.gguf")
+                InfoRow("FREE STORAGE NEEDED", "≥ 2.5 GB (for 1.7B copy + headroom)")
+                InfoRow("FIRST-LOAD CONTEXT", "1024 tokens (safer RAM default)")
                 InfoRow("YOUR FREE STORAGE", Formatters.bytes(hardware.freeStorageBytes))
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "1. Transfer the .gguf file to your phone manually via USB or browser — GHOST//WORKER never downloads multi-GB models automatically.\n" +
-                        "2. Tap PICK .GGUF (SAF) to reference it in-place with zero duplicate disk usage, or COPY INTERNAL to copy it into app-private storage.\n" +
-                        "3. On 8GB devices (Nothing Phone 3a), keep context length at 1024–2048 and enable lazy unload. The model also auto-unloads during Android critical low-memory callbacks.",
+                    "1. Transfer the .gguf file manually via USB or browser — GHOST//WORKER never downloads models automatically.\n" +
+                        "2. Tap PICK .GGUF (SAF) to test via /proc/self/fd, or COPY INTERNAL to place a SHA-256 verified copy in app-private storage (recommended for mmap reliability).\n" +
+                        "3. On 8GB devices (Nothing Phone 3a), start at ctx=1024 and keep lazy unload enabled.",
                     style = MaterialTheme.typography.bodySmall,
                     color = GlyphGrey,
                 )
@@ -195,9 +268,9 @@ fun ModelSetupScreen(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     if (modelState.nativeLibraryLoaded) {
-                        "libghost_llama.so is bundled and loaded. You can load a verified GGUF model above."
+                        "libghost_llama.so is bundled (${modelState.llamaVersion}). Native session IDs are positive opaque handles."
                     } else {
-                        "This build was compiled without NDK/CMake. To bundle libghost_llama.so, push to GitHub to run .github/workflows/android.yml (NDK r26+ + CMake 3.22.1 + llama.cpp) and install the uploaded ghostworker-arm64-debug-apk artifact."
+                        "This build was compiled without NDK/CMake. To bundle libghost_llama.so, push to GitHub to run .github/workflows/android.yml and install the uploaded ghostworker-arm64-debug-apk artifact."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = GlyphGrey,

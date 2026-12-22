@@ -50,7 +50,9 @@ jobs:
       - name: Clone llama.cpp (shallow)
         run: |
           git clone --depth 1 --branch "${LLAMA_CPP_REF}" https://github.com/ggml-org/llama.cpp.git "${GITHUB_WORKSPACE}/../llama.cpp"
-          echo "LLAMA_CPP_DIR=$(realpath "${GITHUB_WORKSPACE}/../llama.cpp")" >> "$GITHUB_ENV"
+          LLAMA_DIR="$(realpath "${GITHUB_WORKSPACE}/../llama.cpp")"
+          echo "LLAMA_CPP_DIR=${LLAMA_DIR}" >> "$GITHUB_ENV"
+          echo "Bundled llama.cpp commit: $(git -C "${LLAMA_DIR}" rev-parse --short HEAD) ($(git -C "${LLAMA_DIR}" show -s --format=%cs HEAD))"
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew

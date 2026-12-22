@@ -159,13 +159,19 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     }
 
     if (showModelSetup) {
+        val smokeOutput by viewModel.smokeTestOutput.collectAsStateWithLifecycle()
+        val smokeRunning by viewModel.smokeTestRunning.collectAsStateWithLifecycle()
         ModelSetupScreen(
             modelState = modelState,
             hardware = hardware,
+            smokeTestOutput = smokeOutput,
+            smokeTestRunning = smokeRunning,
             onPickModel = { modelPicker.launch(arrayOf("*/*")) },
             onCopyInternal = { viewModel.copyModelToInternal() },
             onLoadModel = { viewModel.loadModel() },
             onUnloadModel = { viewModel.unloadModel() },
+            onRunSmokeTest = { viewModel.runModelSmokeTest() },
+            onCancelInference = { viewModel.cancelInference() },
             onClose = { viewModel.closeModelSetup() },
         )
         return

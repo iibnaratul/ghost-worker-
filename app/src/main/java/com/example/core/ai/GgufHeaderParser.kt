@@ -182,4 +182,17 @@ object GgufHeaderParser {
         32 -> "BF16"
         else -> "FTYPE_$fileType"
     }
+
+    /** Common GGUF `general.architecture` identifiers supported by modern llama.cpp (SmolLM2 uses "llama"). */
+    val SUPPORTED_ARCHITECTURES: Set<String> = setOf(
+        "llama", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen3next",
+        "gemma", "gemma2", "gemma3", "phi2", "phi3", "mistral", "mistral3",
+        "smollm", "smollm2", "smollm3", "deepseek2", "command-r", "internlm2",
+        "granite", "granitemoe", "olmo", "olmo2", "stablelm", "starcoder2", "gptneox",
+    )
+
+    fun isKnownSupportedArchitecture(arch: String): Boolean {
+        if (arch.isBlank()) return true // unknown in header; let llama.cpp inspect fully
+        return arch.trim().lowercase() in SUPPORTED_ARCHITECTURES
+    }
 }

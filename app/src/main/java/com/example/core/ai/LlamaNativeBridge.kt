@@ -1,16 +1,39 @@
 package com.example.core.ai
 
+import com.example.domain.model.ModelRuntimeStatus
+
 /**
  * JNI binding contract for native llama.cpp Android runtime (`libghost_llama.so`, ARM64-v8a).
  *
- * Paired C++ implementation lives in `app/src/main/cpp/ghost_llama_jni.cpp`.
- * Build with NDK + CMake + llama.cpp source via `-PGHOST_BUILD_NATIVE=true`.
+ * Handle contract (matched with `app/src/main/cpp/ghost_llama_jni.cpp`):
+ * - Valid session handles are strictly POSITIVE opaque IDs (`>= 1L`) from a native handle table,
+ *   never raw heap pointers (prevents ARM64 TBI/MTE 0xB4xxxxxx tagged pointers appearing negative).
+ * - Error codes are explicit documented negative integers (`-1..-11`, `-100`).
  */
 object LlamaNativeBridge {
 
     interface TokenCallback {
         fun onToken(piece: String)
     }
+
+    const val ERR_IO_OR_PERMISSION = -1L
+    const val ERR_OOM_OR_CONTEXT = -2L
+    const val ERR_PROMPT_TOO_LONG = -3L
+    const val ERR_PROCESS_OR_TOKENIZE = -4L
+    const val ERR_MISSING_CALLBACK = -5L
+    const val ERR_INVALID_HANDLE = -6L
+    const val ERR_UNSUPPORTED_ARCH = -7L
+    const val ERR_UNSUPPORTED_GGUF_VERSION = -8L
+    const val ERR_UNSUPPORTED_TENSOR_TYPE = -9L
+    const val ERR_MMAP_FAILED = -10L
+    const val ERR_CORRUPT_GGUF = -11L
+    const val ERR_NO_LLAMA_SOURCES = -100L
+
+    data class LoadErrorInfo(
+        val status: ModelRuntimeStatus,
+        val detailEn: String,
+        val detailBn: String,
+    )
 
     val isNativeLoaded: Boolean
     val loadError: String?
@@ -28,6 +51,67 @@ object LlamaNativeBridge {
         }
         isNativeLoaded = loaded
         loadError = err
+    }
+
+    /** Maps a non-positive return value from [nativeLoadModel] into an honest bilingual diagnostic. */
+    fun describeLoadError(code: Long, contextLength: Int, architecture: String, llamaVersion: String): LoadErrorInfo {
+        val archLabel = architecture.ifBlank { "unknown" }
+        val verLabel = llamaVersion.ifBlank { "unknown" }
+        return when (code) {
+            ERR_NO_LLAMA_SOURCES -> LoadErrorInfo(
+                ModelRuntimeStatus.MISSING_NATIVE_LIB,
+                "Native library was compiled without llama.cpp sources (GHOST_HAS_LLAMA=0).",
+                "নেটিভ লাইব্রেরি llama.cpp সোর্স ছাড়া কম্পাইল হয়েছে।",
+            )
+            ERR_IO_OR_PERMISSION -> LoadErrorInfo(
+                ModelRuntimeStatus.MISSING_MODEL,
+                "File not found, unreadable, or permission denied opening model (code=$code).",
+                "মডেল ফাইল খোলা যায়নি: ফাইল নেই বা অনুমতি নেই (কোড=$code)।",
+            )
+            ERR_OOM_OR_CONTEXT -> LoadErrorInfo(
+                ModelRuntimeStatus.OUT_OF_MEMORY,
+                "Out of memory creating llama context (ctx=$contextLength, code=$code). Lower context length and retry.",
+                "llama কনটেক্সট তৈরিতে মেমোরি শেষ (OOM, ctx=$contextLength, কোড=$code)।",
+            )
+            ERR_UNSUPPORTED_ARCH -> LoadErrorInfo(
+                ModelRuntimeStatus.INVALID_GGUF,
+                "Unsupported model architecture '$archLabel' in bundled $verLabel (code=$code). Update llama.cpp or choose a llama/qwen3 GGUF.",
+                "বান্ডেল করা $verLabel বিল্ডে '$archLabel' আর্কিটেকচার সমর্থিত নয় (কোড=$code)।",
+            )
+            ERR_UNSUPPORTED_GGUF_VERSION -> LoadErrorInfo(
+                ModelRuntimeStatus.INVALID_GGUF,
+                "Unsupported GGUF format version for $verLabel (code=$code).",
+                "এই $verLabel বিল্ডে GGUF ভার্সন সমর্থিত নয় (কোড=$code)।",
+            )
+            ERR_UNSUPPORTED_TENSOR_TYPE -> LoadErrorInfo(
+                ModelRuntimeStatus.INVALID_GGUF,
+                "Unsupported tensor quantization type in this GGUF file for $verLabel (code=$code).",
+                "এই GGUF ফাইলের টেন্সর টাইপ $verLabel-এ সমর্থিত নয় (কোড=$code)।",
+            )
+            ERR_MMAP_FAILED -> LoadErrorInfo(
+                ModelRuntimeStatus.ERROR,
+                "mmap failed on Android storage and non-mmap fallback also failed (code=$code). Try COPY INTERNAL.",
+                "Android স্টোরেজে mmap এবং নন-mmap ফলব্যাক উভয়ই ব্যর্থ হয়েছে (কোড=$code)।",
+            )
+            ERR_CORRUPT_GGUF -> LoadErrorInfo(
+                ModelRuntimeStatus.INVALID_GGUF,
+                "llama.cpp reported invalid or corrupted GGUF data (code=$code). Check SHA-256 and re-copy.",
+                "llama.cpp অবৈধ বা ক্ষতিগ্রস্ত GGUF ডেটা রিপোর্ট করেছে (কোড=$code)।",
+            )
+            0L -> LoadErrorInfo(
+                ModelRuntimeStatus.ERROR,
+                "Native load returned empty handle (0). Check native log output below.",
+                "নেটিভ লোড খালি হ্যান্ডেল (0) দিয়েছে। নিচের লগ দেখুন।",
+            )
+            else -> {
+                val hex = "0x${java.lang.Long.toHexString(code)}"
+                LoadErrorInfo(
+                    ModelRuntimeStatus.ERROR,
+                    "Unexpected native return code=$code ($hex). Expected positive session ID or error -1..-11; verify native binary matches app version.",
+                    "অপ্রত্যাশিত নেটিভ কোড=$code ($hex)। নিচের llama.cpp লগ পরীক্ষা করুন।",
+                )
+            }
+        }
     }
 
     external fun nativeLoadModel(
@@ -50,4 +134,10 @@ object LlamaNativeBridge {
     external fun nativeUnloadModel(handle: Long)
 
     external fun nativeSystemInfo(): String
+
+    external fun nativeGetLastLogs(): String
+
+    external fun nativeGetLastLoadMode(): String
+
+    external fun nativeGetLlamaVersion(): String
 }

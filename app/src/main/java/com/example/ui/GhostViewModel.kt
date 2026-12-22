@@ -331,8 +331,50 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
         }
     }
 
+    private val _smokeTestOutput = MutableStateFlow("")
+    val smokeTestOutput: StateFlow<String> = _smokeTestOutput.asStateFlow()
+
+    private val _smokeTestRunning = MutableStateFlow(false)
+    val smokeTestRunning: StateFlow<Boolean> = _smokeTestRunning.asStateFlow()
+
     fun cancelInference() {
         repo.llmProvider.cancelGeneration()
+    }
+
+    fun runModelSmokeTest() {
+        if (_smokeTestRunning.value) return
+        viewModelScope.launch {
+            _smokeTestRunning.value = true
+            _smokeTestOutput.value = ""
+            val sb = StringBuilder()
+            val startMs = System.currentTimeMillis()
+            var tokenCount = 0
+            try {
+                repo.llmProvider.generateStream(
+                    prompt = "Answer in one short sentence: What is 2 + 2?",
+                    maxTokens = 48,
+                    temperature = 0.0f,
+                ).collect { piece ->
+                    tokenCount++
+                    sb.append(piece)
+                    _smokeTestOutput.value = sb.toString()
+                }
+                val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000f
+                val tps = if (tokenCount > 0) tokenCount / sec else 0f
+                val summary = if (tokenCount > 0) {
+                    "Smoke test OK: $tokenCount tokens (${String.format(java.util.Locale.US, "%.1f", tps)} tok/s)"
+                } else {
+                    "Smoke test returned 0 tokens."
+                }
+                emitToast(summary)
+            } catch (t: Throwable) {
+                _smokeTestOutput.value = "ERROR: ${t.message ?: t.javaClass.simpleName}"
+                emitToast(t.message ?: "Smoke test failed.")
+            } finally {
+                _smokeTestRunning.value = false
+                refreshHardware()
+            }
+        }
     }
 
     fun updateInferenceConfig(contextLength: Int, threads: Int, keepLoaded: Boolean) {

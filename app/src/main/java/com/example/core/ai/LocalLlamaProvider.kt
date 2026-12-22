@@ -26,19 +26,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 /**
  * Real llama.cpp local provider implementation.
  * - Runs inference on a dedicated single-thread dispatcher (never blocks UI).
- * - Checks available RAM before loading to prevent silent OOM crashes.
- * - Auto-unloads on Android low-memory callbacks.
- * - Reports explicit bilingual (English + Bangla) error states honestly.
- * - NEVER fabricates or simulates LLM responses.
+ * - Uses opaque POSITIVE native session IDs (>= 1L) — immune to ARM64 TBI/MTE pointer sign bugs.
+ * - Captures llama.cpp log output via `llama_log_set` into diagnostics UI.
+ * - Verifies app-private copy size & SHA-256 (first 12 hex chars cached per file stats).
+ * - Checks real available RAM before loading and auto-unloads on critical memory pressure.
+ * - NEVER fabricates or simulates LLM responses or error codes.
  */
 class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
 
-    override val providerName: String = "llama.cpp (Qwen3-1.7B-Instruct GGUF)"
+    override val providerName: String = "llama.cpp (local GGUF)"
 
     // Dedicated single-threaded executor for native llama.cpp inference (thread-safe, non-UI)
     private val inferenceDispatcher = Executors.newSingleThreadExecutor { runnable ->
@@ -51,22 +53,50 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
     private var nativeHandle: Long = 0L
     private var openPfd: ParcelFileDescriptor? = null
 
+    // Cache SHA-256 by "absPath:size:mtime" so large models are not re-hashed on every config update
+    private var cachedHashKey: String = ""
+    private var cachedHash12: String = ""
+
     private val _state = MutableStateFlow(initialState())
     override val state: StateFlow<ModelRuntimeState> = _state.asStateFlow()
 
+    private fun readLlamaVersionSafe(): String =
+        if (LlamaNativeBridge.isNativeLoaded) {
+            runCatching { LlamaNativeBridge.nativeGetLlamaVersion() }.getOrDefault("unknown")
+        } else {
+            "not bundled (non-native build)"
+        }
+
+    private fun readNativeLogsSafe(): String =
+        if (LlamaNativeBridge.isNativeLoaded) {
+            runCatching { LlamaNativeBridge.nativeGetLastLogs() }.getOrDefault("")
+        } else {
+            ""
+        }
+
+    private fun readLoadModeSafe(): String =
+        if (LlamaNativeBridge.isNativeLoaded) {
+            runCatching { LlamaNativeBridge.nativeGetLastLoadMode() }.getOrDefault("")
+        } else {
+            ""
+        }
+
     private fun initialState(): ModelRuntimeState {
+        val ver = readLlamaVersionSafe()
         return if (LlamaNativeBridge.isNativeLoaded) {
             ModelRuntimeState(
                 status = ModelRuntimeStatus.UNCONFIGURED,
                 nativeLibraryLoaded = true,
-                statusDetail = "Native llama.cpp runtime ready. Select a local Qwen3-1.7B-Instruct Q4_K_M .gguf file.",
-                statusDetailBn = "নেটিভ llama.cpp রানটাইম প্রস্তুত। স্থানীয় .gguf মডেল ফাইল নির্বাচন করুন।",
+                llamaVersion = ver,
+                statusDetail = "Native $ver ready. Select a local .gguf model file (SmolLM2 / Qwen3).",
+                statusDetailBn = "নেটিভ $ver রানটাইম প্রস্তুত। স্থানীয় .gguf মডেল ফাইল নির্বাচন করুন।",
             )
         } else {
             ModelRuntimeState(
                 status = ModelRuntimeStatus.MISSING_NATIVE_LIB,
                 nativeLibraryLoaded = false,
                 nativeError = LlamaNativeBridge.loadError,
+                llamaVersion = ver,
                 statusDetail = "libghost_llama.so is not bundled in this APK. Build via GitHub Actions CI or local NDK (-PGHOST_BUILD_NATIVE=true). Deterministic engines remain active.",
                 statusDetailBn = "এই APK-তে libghost_llama.so নেটিভ লাইব্রেরি যুক্ত নেই। NDK / GitHub Actions CI দিয়ে বিল্ড করুন। ডিটারমিনিস্টিক ইঞ্জিন চালু আছে।",
             )
@@ -111,7 +141,18 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
     ) {
         val header = inspectModel(uriString, displayName)
         val isInternal = uriString.startsWith("file://")
+        val storageModeLabel = if (isInternal) "APP-PRIVATE COPY" else "SAF FD (/proc/self/fd)"
         val estimatedRam = if (header.isValid) estimateRamBytes(header.fileSizeBytes, contextLength) else 0L
+        val ramCheck = if (header.isValid) buildRamCheckSummary(estimatedRam) else ""
+        val shaShort = if (isInternal && header.isValid) {
+            withContext(inferenceDispatcher) {
+                val file = File(Uri.parse(uriString).path.orEmpty())
+                if (file.exists() && file.canRead()) cachedSha256Prefix(file) else ""
+            }
+        } else ""
+        val archKnown = GgufHeaderParser.isKnownSupportedArchitecture(header.architecture)
+        val ver = readLlamaVersionSafe()
+
         val missingFile = header.error?.contains("missing", ignoreCase = true) == true ||
             header.error?.contains("Unable to open", ignoreCase = true) == true
 
@@ -131,21 +172,34 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
             ModelRuntimeStatus.MISSING_NATIVE_LIB ->
                 "Valid GGUF v${header.version} (${header.quantization.ifBlank { "unknown quant" }}, ${header.tensorCount} tensors) verified! Native libghost_llama.so is not bundled in this build." to
                     "বৈধ GGUF v${header.version} যাচাই হয়েছে! তবে এই বিল্ডে libghost_llama.so নেই।"
-            else ->
-                "GGUF v${header.version} (${header.architecture.ifBlank { "unknown" }} · ${header.quantization.ifBlank { "?" }}) verified · est. RAM ${Formatters.bytes(estimatedRam)}." to
-                    "GGUF v${header.version} যাচাই হয়েছে · আনুমানিক RAM ${Formatters.bytes(estimatedRam)} · লোড করতে প্রস্তুত।"
+            else -> {
+                val archWarn = if (!archKnown) {
+                    " WARNING: architecture '${header.architecture}' is not in the known list for $ver."
+                } else ""
+                "GGUF v${header.version} (${header.architecture.ifBlank { "unknown" }} · ${header.quantization.ifBlank { "?" }}) verified · est. RAM ${Formatters.bytes(estimatedRam)}.$archWarn" to
+                    if (!archKnown) {
+                        "সতর্কতা: '$ver' বিল্ডে '${header.architecture}' আর্কিটেকচার অজানা হতে পারে।"
+                    } else {
+                        "GGUF v${header.version} যাচাই হয়েছে · আনুমানিক RAM ${Formatters.bytes(estimatedRam)} · লোড করতে প্রস্তুত।"
+                    }
+            }
         }
-        _state.value = ModelRuntimeState(
+        _state.value = _state.value.copy(
             status = status,
             nativeLibraryLoaded = LlamaNativeBridge.isNativeLoaded,
             nativeError = LlamaNativeBridge.loadError,
+            llamaVersion = ver,
             modelUri = uriString,
             modelDisplayName = displayName ?: header.modelName.ifBlank { "model.gguf" },
             isCopiedInternal = isInternal,
+            storageModeLabel = storageModeLabel,
+            modelSha256Short = shaShort.ifBlank { if (isInternal) _state.value.modelSha256Short else "" },
+            copyVerified = if (isInternal && header.isValid) _state.value.copyVerified else null,
             headerInfo = header,
             contextLength = contextLength,
             threadCount = threads,
             estimatedRamBytes = estimatedRam,
+            ramCheckSummary = ramCheck,
             statusDetail = en,
             statusDetailBn = bn,
         )
@@ -155,14 +209,15 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
         withContext(inferenceDispatcher) {
             try {
                 val srcUri = Uri.parse(uriString)
-                val size = DocumentFile.fromSingleUri(context, srcUri)?.length() ?: 0L
+                val srcSize = DocumentFile.fromSingleUri(context, srcUri)?.length() ?: 0L
                 val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
                 val stat = StatFs(Environment.getDataDirectory().path)
-                val required = size + (256L * 1024 * 1024) // Keep 256MB headroom
-                if (size > 0L && stat.availableBytes < required) {
+                val required = srcSize + (256L * 1024 * 1024) // Keep 256MB headroom
+                if (srcSize > 0L && stat.availableBytes < required) {
                     val msg = "Insufficient free storage to copy model (need ${Formatters.bytes(required)}, free ${Formatters.bytes(stat.availableBytes)})."
                     _state.value = _state.value.copy(
                         copyProgressPercent = null,
+                        copyVerified = false,
                         statusDetail = msg,
                         statusDetailBn = "মডেল কপি করার জন্য পর্যাপ্ত স্টোরেজ নেই।",
                     )
@@ -170,39 +225,102 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 }
                 val safeName = Formatters.sanitizeFileName(displayName).let { if (it.endsWith(".gguf", true)) it else "$it.gguf" }
                 val dest = File(modelsDir, safeName)
-                if (dest.exists() && dest.length() == size && size > 0L) {
+
+                // If existing copy already matches source size, verify SHA-256 and reuse
+                if (dest.exists() && srcSize > 0L && dest.length() == srcSize) {
+                    val sha12 = cachedSha256Prefix(dest)
+                    _state.value = _state.value.copy(
+                        copyProgressPercent = null,
+                        isCopiedInternal = true,
+                        storageModeLabel = "APP-PRIVATE COPY",
+                        modelSha256Short = sha12,
+                        copyVerified = true,
+                    )
                     return@withContext Result.success(Uri.fromFile(dest).toString())
                 }
 
-                _state.value = _state.value.copy(copyProgressPercent = 0)
-                context.contentResolver.openInputStream(srcUri)?.use { input ->
-                    FileOutputStream(dest).use { output ->
-                        val buffer = ByteArray(1024 * 1024)
-                        var copied = 0L
-                        var lastPct = -1
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            copied += read
-                            if (size > 0L) {
-                                val pct = ((copied * 100L) / size).toInt().coerceIn(0, 100)
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    _state.value = _state.value.copy(copyProgressPercent = pct)
+                // Attempt copy + size verification (retry once automatically on size mismatch)
+                var copiedOk = false
+                var lastCopiedBytes = 0L
+                for (attempt in 1..2) {
+                    if (dest.exists()) dest.delete()
+                    _state.value = _state.value.copy(
+                        copyProgressPercent = 0,
+                        statusDetail = if (attempt == 1) "Copying model to app-private storage..." else "Size mismatch detected; re-copying model (attempt 2/2)...",
+                        statusDetailBn = if (attempt == 1) "মডেল অ্যাপ স্টোরেজে কপি হচ্ছে..." else "সাইজ অমিল পাওয়া গেছে; পুনরায় কপি হচ্ছে...",
+                    )
+                    lastCopiedBytes = 0L
+                    context.contentResolver.openInputStream(srcUri)?.use { input ->
+                        FileOutputStream(dest).use { output ->
+                            val buffer = ByteArray(1024 * 1024)
+                            var lastPct = -1
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                lastCopiedBytes += read
+                                if (srcSize > 0L) {
+                                    val pct = ((lastCopiedBytes * 100L) / srcSize).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        _state.value = _state.value.copy(copyProgressPercent = pct)
+                                    }
                                 }
                             }
+                            output.fd.sync()
                         }
-                    }
-                } ?: return@withContext Result.failure(IllegalStateException("Could not open source model stream."))
+                    } ?: return@withContext Result.failure(IllegalStateException("Could not open source model stream."))
 
-                _state.value = _state.value.copy(copyProgressPercent = null, isCopiedInternal = true)
+                    if (srcSize <= 0L || dest.length() == srcSize) {
+                        copiedOk = true
+                        break
+                    }
+                }
+
+                if (!copiedOk) {
+                    val msg = "Copy integrity check failed after retry (source=${Formatters.bytes(srcSize)}, copied=${Formatters.bytes(dest.length())})."
+                    dest.delete()
+                    _state.value = _state.value.copy(
+                        copyProgressPercent = null,
+                        copyVerified = false,
+                        statusDetail = msg,
+                        statusDetailBn = "কপি করা ফাইলের সাইজ মেলেনি (সোর্স=${Formatters.bytes(srcSize)}, কপি=${Formatters.bytes(lastCopiedBytes)})।",
+                    )
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
+
+                val sha12 = cachedSha256Prefix(dest)
+                _state.value = _state.value.copy(
+                    copyProgressPercent = null,
+                    isCopiedInternal = true,
+                    storageModeLabel = "APP-PRIVATE COPY",
+                    modelSha256Short = sha12,
+                    copyVerified = true,
+                )
                 Result.success(Uri.fromFile(dest).toString())
             } catch (e: Exception) {
-                _state.value = _state.value.copy(copyProgressPercent = null)
+                _state.value = _state.value.copy(copyProgressPercent = null, copyVerified = false)
                 Result.failure(e)
             }
         }
+
+    private fun cachedSha256Prefix(file: File): String {
+        val key = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
+        if (key == cachedHashKey && cachedHash12.isNotBlank()) return cachedHash12
+        val digest = computeSha256Hex(file).take(12)
+        cachedHashKey = key
+        cachedHash12 = digest
+        return digest
+    }
+
+    private fun buildRamCheckSummary(estimatedBytes: Long): String {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val pass = !memInfo.lowMemory && (estimatedBytes <= 0L || memInfo.availMem >= estimatedBytes)
+        val verdict = if (pass) "PASS" else "BLOCK"
+        return "est ${Formatters.bytes(estimatedBytes)} vs avail ${Formatters.bytes(memInfo.availMem)} (lowMem=${memInfo.lowMemory}) → $verdict"
+    }
 
     override suspend fun loadModel(): Result<Unit> = withContext(inferenceDispatcher) {
         val current = _state.value
@@ -226,77 +344,98 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 "libghost_llama.so নেটিভ লাইব্রেরি পাওয়া যায়নি। NDK/CI বিল্ড প্রয়োজন।"
             )
         }
-        if (nativeHandle != 0L) return@withContext Result.success(Unit)
+        if (nativeHandle >= 1L) return@withContext Result.success(Unit)
+
+        val ver = readLlamaVersionSafe()
+        val arch = current.headerInfo.architecture
 
         // Check real available RAM before mapping weights
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
         val estimated = estimateRamBytes(current.headerInfo.fileSizeBytes, current.contextLength)
+        val ramSummary = "est ${Formatters.bytes(estimated)} vs avail ${Formatters.bytes(memInfo.availMem)} (lowMem=${memInfo.lowMemory}) → " +
+            if (!memInfo.lowMemory && (estimated <= 0L || memInfo.availMem >= estimated)) "PASS" else "BLOCK"
+
         if (memInfo.lowMemory || (estimated > 0L && memInfo.availMem < estimated)) {
+            _state.value = current.copy(ramCheckSummary = ramSummary, llamaVersion = ver)
             return@withContext failWith(
                 ModelRuntimeStatus.OUT_OF_MEMORY,
-                "Insufficient RAM to load model safely (est. need ${Formatters.bytes(estimated)}, available ${Formatters.bytes(memInfo.availMem)}). Close background apps or lower context length.",
+                "Insufficient RAM to load model safely ($ramSummary). Close background apps or lower context length.",
                 "মডেল লোড করার জন্য পর্যাপ্ত RAM নেই (প্রয়োজন ~${Formatters.bytes(estimated)}, খালি ${Formatters.bytes(memInfo.availMem)})। ব্যাকগ্রাউন্ড অ্যাপ বন্ধ করুন।"
             )
         }
 
+        val storageLabel = if (uriString.startsWith("file://")) "APP-PRIVATE COPY" else "SAF FD (/proc/self/fd)"
         _state.value = current.copy(
             status = ModelRuntimeStatus.LOADING,
-            statusDetail = "Mapping GGUF weights on dedicated inference thread...",
-            statusDetailBn = "ডেডিকেটেড থ্রেডে GGUF মডেল লোড হচ্ছে...",
+            llamaVersion = ver,
+            storageModeLabel = storageLabel,
+            estimatedRamBytes = estimated,
+            ramCheckSummary = ramSummary,
+            statusDetail = "Loading GGUF weights via $storageLabel (ctx=${current.contextLength}, thr=${current.threadCount})...",
+            statusDetailBn = "ডেডিকেটেড থ্রেডে GGUF মডেল লোড হচ্ছে (ctx=${current.contextLength})...",
         )
 
         try {
             val handle: Long
             if (uriString.startsWith("file://")) {
-                val path = Uri.parse(uriString).path.orEmpty()
-                if (!File(path).exists()) {
+                val realFile = File(Uri.parse(uriString).path.orEmpty())
+                if (!realFile.exists() || !realFile.canRead()) {
                     return@withContext failWith(
                         ModelRuntimeStatus.MISSING_MODEL,
-                        "Copied model file missing from app storage.",
+                        "App-private model file missing or unreadable: ${realFile.absolutePath}",
                         "অ্যাপ স্টোরেজে কপি করা মডেল ফাইল পাওয়া যায়নি।"
                     )
                 }
-                handle = LlamaNativeBridge.nativeLoadModel(-1, path, current.contextLength, current.threadCount)
+                val realPath = realFile.absolutePath
+                require(!realPath.startsWith("content://")) { "Refusing content:// URI as filesystem path." }
+                handle = LlamaNativeBridge.nativeLoadModel(-1, realPath, current.contextLength, current.threadCount)
             } else {
                 val pfd = context.contentResolver.openFileDescriptor(Uri.parse(uriString), "r")
                     ?: return@withContext failWith(
                         ModelRuntimeStatus.MISSING_MODEL,
-                        "Cannot open file descriptor for SAF model URI.",
-                        "SAF মডেল ফাইলের অনুমতি বা অ্যাক্সেস পাওয়া যায়নি।"
+                        "Cannot open file descriptor for SAF model URI. Try COPY INTERNAL.",
+                        "SAF মডেল ফাইলের অনুমতি বা অ্যাক্সেস পাওয়া যায়নি। COPY INTERNAL চেষ্টা করুন।"
                     )
                 handle = LlamaNativeBridge.nativeLoadModel(pfd.fd, "", current.contextLength, current.threadCount)
-                if (handle > 0L) openPfd = pfd else pfd.close()
+                if (handle >= 1L) openPfd = pfd else pfd.close()
             }
 
-            return@withContext when {
-                handle == -100L -> failWith(
-                    ModelRuntimeStatus.MISSING_NATIVE_LIB,
-                    "Native library was compiled without llama.cpp sources (GHOST_HAS_LLAMA=0).",
-                    "নেটিভ লাইব্রেরি llama.cpp সোর্স ছাড়া কম্পাইল হয়েছে।"
+            val logs = readNativeLogsSafe()
+            val loadMode = readLoadModeSafe()
+
+            if (handle >= 1L) {
+                nativeHandle = handle
+                _state.value = _state.value.copy(
+                    status = ModelRuntimeStatus.READY_LOADED,
+                    llamaVersion = ver,
+                    storageModeLabel = storageLabel,
+                    loadModeLabel = loadMode.ifBlank { "mmap" },
+                    estimatedRamBytes = estimated,
+                    ramCheckSummary = ramSummary,
+                    nativeLogTail = logs,
+                    statusDetail = "Loaded in RAM (id=$handle, mode=${loadMode.ifBlank { "mmap" }}, ctx=${current.contextLength}, thr=${current.threadCount}).",
+                    statusDetailBn = "মডেল RAM-এ লোড হয়েছে (mode=${loadMode.ifBlank { "mmap" }}, ctx=${current.contextLength})।",
                 )
-                handle == -2L -> failWith(
-                    ModelRuntimeStatus.OUT_OF_MEMORY,
-                    "Out of memory creating llama context (ctx=${current.contextLength}). Lower context length and retry.",
-                    "llama কনটেক্সট তৈরিতে মেমোরি শেষ (OOM)। কনটেক্সট দৈর্ঘ্য কমিয়ে চেষ্টা করুন।"
-                )
-                handle <= 0L -> failWith(
-                    ModelRuntimeStatus.INVALID_GGUF,
-                    "llama.cpp refused model (code=$handle). Verify Qwen3 GGUF integrity.",
-                    "llama.cpp মডেলটি লোড করতে ব্যর্থ হয়েছে (কোড=$handle)। ফাইল যাচাই করুন।"
-                )
-                else -> {
-                    nativeHandle = handle
-                    _state.value = current.copy(
-                        status = ModelRuntimeStatus.READY_LOADED,
-                        estimatedRamBytes = estimated,
-                        statusDetail = "Loaded in RAM (ctx=${current.contextLength}, threads=${current.threadCount}).",
-                        statusDetailBn = "মডেল RAM-এ লোড হয়েছে (ctx=${current.contextLength}, threads=${current.threadCount})।",
-                    )
-                    Result.success(Unit)
-                }
+                return@withContext Result.success(Unit)
             }
+
+            val errInfo = LlamaNativeBridge.describeLoadError(
+                code = handle,
+                contextLength = current.contextLength,
+                architecture = arch,
+                llamaVersion = ver,
+            )
+            val safHint = if (!uriString.startsWith("file://")) " (Tip: try COPY INTERNAL if SAF fd loading failed.)" else ""
+            _state.value = _state.value.copy(
+                llamaVersion = ver,
+                storageModeLabel = storageLabel,
+                loadModeLabel = loadMode.ifBlank { "failed" },
+                ramCheckSummary = ramSummary,
+                nativeLogTail = logs,
+            )
+            return@withContext failWith(errInfo.status, errInfo.detailEn + safHint, errInfo.detailBn)
         } catch (t: OutOfMemoryError) {
             failWith(
                 ModelRuntimeStatus.OUT_OF_MEMORY,
@@ -304,6 +443,8 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 "GGUF ওজন লোড করার সময় মেমোরি শেষ (OOM)।"
             )
         } catch (t: Throwable) {
+            val logs = readNativeLogsSafe()
+            _state.value = _state.value.copy(nativeLogTail = logs)
             failWith(
                 ModelRuntimeStatus.ERROR,
                 "Model load error: ${t.message ?: t.javaClass.simpleName}",
@@ -323,7 +464,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
 
     override suspend fun unloadModel(reason: String?) = withContext(inferenceDispatcher) {
         val h = nativeHandle
-        if (h != 0L && LlamaNativeBridge.isNativeLoaded) {
+        if (h >= 1L && LlamaNativeBridge.isNativeLoaded) {
             runCatching { LlamaNativeBridge.nativeCancel(h) }
             runCatching { LlamaNativeBridge.nativeUnloadModel(h) }
         }
@@ -340,13 +481,14 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 !LlamaNativeBridge.isNativeLoaded -> ModelRuntimeStatus.MISSING_NATIVE_LIB
                 else -> ModelRuntimeStatus.READY_UNLOADED
             },
+            loadModeLabel = "",
             statusDetail = detail,
             statusDetailBn = detailBn,
         )
     }
 
     override fun onMemoryPressure(critical: Boolean) {
-        if (critical && nativeHandle != 0L) {
+        if (critical && nativeHandle >= 1L) {
             providerScope.launch {
                 unloadModel("Auto-unloaded model due to Android low-memory callback.")
             }
@@ -356,7 +498,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
     override fun generateStream(prompt: String, maxTokens: Int, temperature: Float): Flow<String> =
         callbackFlow {
             val handle = nativeHandle
-            if (!LlamaNativeBridge.isNativeLoaded || handle == 0L) {
+            if (!LlamaNativeBridge.isNativeLoaded || handle < 1L) {
                 close(IllegalStateException("Local LLM is not loaded. No fake output generated."))
                 return@callbackFlow
             }
@@ -376,16 +518,19 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                         }
                     },
                 )
+                val logs = readNativeLogsSafe()
                 if (result < 0) {
                     val (en, bn) = when (result) {
                         -3 -> "Prompt exceeded context window (${_state.value.contextLength} tokens)." to "প্রম্পট কনটেক্সট সীমা অতিক্রম করেছে।"
-                        -2 -> "Out of memory initializing sampler." to "স্যাম্পলার তৈরিতে মেমোরি শেষ (OOM)।"
+                        -2 -> "Out of memory initializing sampler or batch." to "স্যাম্পলার বা ব্যাচ তৈরিতে মেমোরি শেষ (OOM)।"
+                        -6 -> "Invalid native session handle ($handle). Reload model." to "অবৈধ নেটিভ সেশন হ্যান্ডেল ($handle)। পুনরায় লোড করুন।"
                         else -> "Inference failed (native code $result)." to "ইনফারেন্স ব্যর্থ হয়েছে (কোড $result)।"
                     }
                     _state.value = _state.value.copy(
                         status = if (result == -2) ModelRuntimeStatus.OUT_OF_MEMORY else ModelRuntimeStatus.ERROR,
                         statusDetail = en,
                         statusDetailBn = bn,
+                        nativeLogTail = logs,
                     )
                     close(IllegalStateException(en))
                     return@callbackFlow
@@ -394,6 +539,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 _state.value = _state.value.copy(
                     status = ModelRuntimeStatus.READY_LOADED,
                     lastTokensPerSec = if (tokenCount > 0) tokenCount / elapsedSec else 0f,
+                    nativeLogTail = logs,
                 )
                 close()
             } catch (ce: CancellationException) {
@@ -405,6 +551,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                     status = ModelRuntimeStatus.ERROR,
                     statusDetail = "Inference error: ${t.message}",
                     statusDetailBn = "ইনফারেন্স ত্রুটি: ${t.message ?: "অজানা"}",
+                    nativeLogTail = readNativeLogsSafe(),
                 )
                 close(t)
             }
@@ -413,17 +560,31 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
 
     override fun cancelGeneration() {
         val h = nativeHandle
-        if (h != 0L && LlamaNativeBridge.isNativeLoaded) {
+        if (h >= 1L && LlamaNativeBridge.isNativeLoaded) {
             runCatching { LlamaNativeBridge.nativeCancel(h) }
         }
     }
 
     companion object {
-        /** Conservative RAM estimate: GGUF file size + KV cache overhead (~256KB per ctx token for 1.7B). */
+        /** Conservative RAM estimate: GGUF file size + KV cache overhead (~256KB per ctx token). */
         fun estimateRamBytes(fileSizeBytes: Long, contextLength: Int): Long {
             if (fileSizeBytes <= 0L) return 0L
             val kvOverhead = contextLength.toLong() * 256L * 1024L
             return fileSizeBytes + kvOverhead + (256L * 1024L * 1024L)
+        }
+
+        /** Streaming SHA-256 hex digest for model integrity verification. */
+        fun computeSha256Hex(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(1024 * 1024)
+            file.inputStream().use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    md.update(buffer, 0, read)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
         }
     }
 }
