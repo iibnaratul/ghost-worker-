@@ -60,6 +60,39 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Robolectric Android SDK jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-sdk36-4.16.1-13921718-i7
+          restore-keys: |
+            robolectric-sdk36-
+
+      - name: Pre-fetch Robolectric SDK 36 jar (with retries)
+        run: |
+          VER="16-robolectric-13921718-i7"
+          DEST="${HOME}/.m2/repository/org/robolectric/android-all-instrumented/${VER}"
+          BASE_1="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/${VER}"
+          BASE_2="https://repo.maven.apache.org/maven2/org/robolectric/android-all-instrumented/${VER}"
+          mkdir -p "${DEST}"
+          for FILE in \
+            "android-all-instrumented-${VER}.jar" \
+            "android-all-instrumented-${VER}.jar.sha512" \
+            "android-all-instrumented-${VER}.pom" \
+            "android-all-instrumented-${VER}.pom.sha512"; do
+            if [ -s "${DEST}/${FILE}" ]; then
+              echo "Cached: ${FILE}"
+              continue
+            fi
+            echo "Downloading ${FILE}..."
+            curl -fSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+              -o "${DEST}/${FILE}.tmp" "${BASE_1}/${FILE}" || \
+            curl -fSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+              -o "${DEST}/${FILE}.tmp" "${BASE_2}/${FILE}"
+            mv "${DEST}/${FILE}.tmp" "${DEST}/${FILE}"
+          done
+          ls -lh "${DEST}"
+
       - name: Run unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
