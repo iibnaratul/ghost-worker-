@@ -16,7 +16,9 @@ import com.example.core.storage.FileSortOrder
 import com.example.core.storage.FullStorageScanner
 import com.example.core.storage.NativeDirEntry
 import com.example.core.storage.NativeDirListing
+import com.example.core.storage.RootOverlapWarning
 import com.example.core.storage.SafFileScanner
+import com.example.core.storage.SafPathMatcher
 import com.example.core.storage.ScanProgress
 import com.example.core.worker.GhostNotifier
 import com.example.core.worker.GhostScanWorker
@@ -42,8 +44,16 @@ import com.example.core.jarvis.CapabilityRegistry
 import com.example.core.jarvis.ChatPromptBuilder
 import com.example.core.jarvis.ChatRouteType
 import com.example.core.jarvis.ChatRouter
+import com.example.core.jarvis.DeterministicRouter
 import com.example.core.jarvis.GhostReflectionWorker
 import com.example.core.jarvis.JarvisCoordinator
+import com.example.core.jarvis.MusicLanguage
+import com.example.core.jarvis.MusicLanguageClassifier
+import com.example.core.jarvis.PendingAction
+import com.example.core.jarvis.PendingActionMachine
+import com.example.core.jarvis.PendingActionState
+import com.example.core.jarvis.PendingFollowUpIntent
+import com.example.core.jarvis.PendingPlanItem
 import com.example.core.jarvis.SpeechTextSanitizer
 import com.example.core.jarvis.TtsVoiceInfo
 import com.example.domain.model.DailyBrief
@@ -132,6 +142,12 @@ class GhostRepository(
     private val _prefillBenchmarks = MutableStateFlow<Map<String, String>>(emptyMap())
     val prefillBenchmarks: StateFlow<Map<String, String>> = _prefillBenchmarks.asStateFlow()
 
+    private val _pendingAction = MutableStateFlow<PendingAction?>(null)
+    val pendingAction: StateFlow<PendingAction?> = _pendingAction.asStateFlow()
+
+    private val _overlappingRoots = MutableStateFlow<List<RootOverlapWarning>>(emptyList())
+    val overlappingRoots: StateFlow<List<RootOverlapWarning>> = _overlappingRoots.asStateFlow()
+
     val folders: Flow<List<AuthorizedFolderEntity>> = folderDao.observeAll()
     val files: Flow<List<IndexedFileEntity>> = fileDao.observeAll()
     val documents: Flow<List<DocumentIntelligenceEntity>> = documentDao.observeAll()
@@ -165,6 +181,8 @@ class GhostRepository(
         jarvis.ensureSeeded()
         refreshAllFilesAccess()
         val prefs = preferences.prefsFlow.first()
+        _pendingAction.value = PendingActionMachine.deserialize(prefs.pendingActionRaw)
+        refreshOverlappingRoots()
         jarvis.voice.applyVoiceConfig(
             voiceEn = prefs.ttsVoiceNameEn,
             voiceBn = prefs.ttsVoiceNameBn,
@@ -314,34 +332,114 @@ class GhostRepository(
 
     fun getHardwareSnapshot(): DeviceHardwareSnapshot = scanner.getDeviceHardwareSnapshot()
 
+    fun getFolderPermissionLabel(treeUriString: String): String {
+        if (treeUriString.startsWith("file://")) {
+            return if (AllFilesAccessHelper.hasAllFilesAccess()) "ALL FILES GRANTED" else "REVOKED"
+        }
+        val persisted = runCatching { context.contentResolver.persistedUriPermissions }.getOrDefault(emptyList())
+        val match = persisted.firstOrNull { it.uri.toString() == treeUriString }
+        return when {
+            match == null -> "NOT PERSISTED"
+            match.isReadPermission && match.isWritePermission -> "R/W PERSISTED"
+            match.isReadPermission -> "READ-ONLY PERSISTED"
+            else -> "NO READ GRANT"
+        }
+    }
+
+    private suspend fun refreshOverlappingRoots() {
+        val all = folderDao.getAll()
+        _overlappingRoots.value = SafPathMatcher.detectOverlappingRoots(all)
+    }
+
+    private suspend fun persistPendingAction(action: PendingAction?) {
+        val updated = action?.copy(updatedAt = System.currentTimeMillis())
+        _pendingAction.value = updated
+        preferences.setPendingActionRaw(PendingActionMachine.serialize(updated))
+    }
+
     suspend fun authorizeFolder(treeUri: Uri): Result<AuthorizedFolderEntity> = withContext(Dispatchers.IO) {
         try {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            runCatching { context.contentResolver.takePersistableUriPermission(treeUri, flags) }
-                .onFailure {
-                    // Fallback read-only persist if provider only grants read
-                    context.contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-            val uriStr = treeUri.toString()
-            val existing = folderDao.findByUri(uriStr)
-            if (existing != null) return@withContext Result.success(existing)
+            val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            var rwSuccess = false
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(treeUri, rwFlags)
+                rwSuccess = true
+            }.onFailure {
+                // Fallback read-only persist if provider only grants read
+                context.contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
 
-            val name = scanner.resolveTreeDisplayName(treeUri)
-            val id = folderDao.insert(
-                AuthorizedFolderEntity(
-                    treeUri = uriStr,
-                    displayName = name,
+            val uriStr = treeUri.toString()
+            val persisted = runCatching { context.contentResolver.persistedUriPermissions }.getOrDefault(emptyList())
+            val pMatch = persisted.firstOrNull { it.uri.toString() == uriStr }
+            val permNote = when {
+                pMatch != null && pMatch.isReadPermission && pMatch.isWritePermission -> "read/write, persisted"
+                pMatch != null && pMatch.isReadPermission -> "read-only, persisted (moves may be blocked)"
+                rwSuccess -> "persist requested, awaiting OS confirmation"
+                else -> "NOT persisted — provider refused persistable grant"
+            }
+
+            val existing = folderDao.findByUri(uriStr)
+            val name = existing?.displayName ?: scanner.resolveTreeDisplayName(treeUri)
+            val canonicalPath = SafPathMatcher.extractCanonicalPath(uriStr, name)
+            val entity = if (existing != null) {
+                existing
+            } else {
+                val id = folderDao.insert(
+                    AuthorizedFolderEntity(
+                        treeUri = uriStr,
+                        displayName = name,
+                    )
                 )
-            )
-            val entity = AuthorizedFolderEntity(id = id, treeUri = uriStr, displayName = name)
+                AuthorizedFolderEntity(id = id, treeUri = uriStr, displayName = name)
+            }
+
+            refreshOverlappingRoots()
+            val overlapNotes = _overlappingRoots.value.filter {
+                it.childFolderId == entity.id || it.parentFolderId == entity.id
+            }.map { it.message }
+
             logEvent(
                 AgentPipelineStage.PERCEIVE,
                 LogSeverity.SECURITY,
                 PermissionLevel.L0_READ,
                 "GUARDIAN",
-                "Authorized SAF folder '$name' (scoped access granted)."
+                "Authorized SAF folder '$name' ($permNote · path=$canonicalPath)."
             )
-            scanFolderById(id, "INITIAL_GRANT")
+
+            // Explicit VERIFIED confirmation card in Brain so owner sees authorization succeeded immediately
+            val confirmBody = buildString {
+                append("Authorized: $name ($permNote)\n")
+                append("Path hint: $canonicalPath\n")
+                append("Doc ID: ${SafPathMatcher.extractDocumentId(uriStr)}")
+                if (overlapNotes.isNotEmpty()) {
+                    append("\n\nOverlap detected: ")
+                    append(overlapNotes.joinToString(" "))
+                }
+            }
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "ACTION_PLAN",
+                    title = "VERIFIED // AUTHORIZED $name",
+                    body = confirmBody,
+                    toolsUsed = "auth_verified",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.VERIFIED.code,
+                    engineLabel = "SAF REGISTRY",
+                    sourceCitation = "persistedUriPermissions · $permNote",
+                )
+            )
+
+            scanFolderById(entity.id, "INITIAL_GRANT")
+
+            // Auto-resume any open PendingAction covered by this newly authorized tree!
+            val openPa = _pendingAction.value
+            if (openPa != null && openPa.isOpen &&
+                SafPathMatcher.treeCoversTarget(uriStr, name, openPa.targetPath)
+            ) {
+                buildLanguagePlanForAction(openPa.copy(parked = false), "en")
+            }
+
             Result.success(entity)
         } catch (e: Exception) {
             logEvent(
@@ -350,6 +448,18 @@ class GhostRepository(
                 PermissionLevel.L0_READ,
                 "GUARDIAN",
                 "Failed to persist SAF folder permission: ${e.message}"
+            )
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "ACTION_PLAN",
+                    title = "AUTH FAILED // NOT PERSISTED",
+                    body = "Could not persist SAF folder permission: ${e.message ?: "unknown error"}. Try re-selecting the folder.",
+                    toolsUsed = "action_auth_downloads",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.DONT_KNOW.code,
+                    engineLabel = "SAF REGISTRY",
+                    sourceCitation = "takePersistableUriPermission failed",
+                )
             )
             Result.failure(e)
         }
@@ -364,12 +474,25 @@ class GhostRepository(
         }
         fileDao.deleteByFolder(folder.id)
         folderDao.deleteById(folder.id)
+        refreshOverlappingRoots()
         logEvent(
             AgentPipelineStage.EXECUTE,
             LogSeverity.SECURITY,
             PermissionLevel.L4_RESTRICTED,
             "GUARDIAN",
             "Removed storage root '${folder.displayName}' and cleared its cached index."
+        )
+    }
+
+    suspend fun keepDeepestRootOnly(warning: RootOverlapWarning) = withContext(Dispatchers.IO) {
+        val parent = folderDao.getAll().firstOrNull { it.id == warning.parentFolderId } ?: return@withContext
+        revokeFolder(parent)
+        logEvent(
+            AgentPipelineStage.EXECUTE,
+            LogSeverity.INFO,
+            PermissionLevel.L0_READ,
+            "DEDUPE",
+            "Removed parent overlapping root '${parent.displayName}', kept deeper root '${warning.childName}'.",
         )
     }
 
@@ -596,6 +719,30 @@ class GhostRepository(
             val prefs = preferences.prefsFlow.first()
             val muted = prefs.ttsMuted
             jarvis.voice.applyVoiceConfig(prefs.ttsVoiceNameEn, prefs.ttsVoiceNameBn, prefs.ttsRate, prefs.ttsPitch)
+
+            // FIX 2: Active PendingAction state machine runs FIRST (before ChatRouter / LLM!)
+            val openPa = _pendingAction.value
+            val followUp = PendingActionMachine.detectFollowUp(text, openPa)
+            if (followUp != null && openPa != null) {
+                handlePendingFollowUp(followUp, openPa, allFolders, muted)
+                return@withContext
+            }
+
+            // FIX 4: Exact organize-music-by-language request (e.g. Download/snaptube/snaptube audio)
+            val langReq = PendingActionMachine.parseOrganizeByLanguageRequest(text)
+            if (langReq != null) {
+                val (targetPath, categories, _) = langReq
+                val newAction = PendingAction(
+                    id = "pa_${System.currentTimeMillis()}",
+                    type = "organize_music_by_language",
+                    targetPath = targetPath,
+                    categories = categories,
+                    state = PendingActionState.NEEDS_AUTH,
+                )
+                persistPendingAction(newAction)
+                buildLanguagePlanForAction(newAction, DeterministicRouter.detectLanguage(text))
+                return@withContext
+            }
 
             // Part A: Multi-turn action grounding ("organise my file" -> "download folder" -> "separate all music")
             val slotOutcome = ActionGrounding.evaluateTurn(text, _pendingActionTask.value)
@@ -898,6 +1045,7 @@ class GhostRepository(
                                         replyText = sentence,
                                         hasToolReceipt = false,
                                         language = decision.language,
+                                        activePendingAction = _pendingAction.value,
                                     )
                                     if (chunkGuard.flagged) {
                                         spokeAnyUnsafeGuard = true
@@ -926,6 +1074,7 @@ class GhostRepository(
                         replyText = replyText,
                         hasToolReceipt = false,
                         language = decision.language,
+                        activePendingAction = _pendingAction.value,
                     )
                     val finalBody = when {
                         guardResult.flagged -> guardResult.safeBody
@@ -994,6 +1143,464 @@ class GhostRepository(
         }
     }
 
+    private suspend fun handlePendingFollowUp(
+        intent: PendingFollowUpIntent,
+        action: PendingAction,
+        allFolders: List<AuthorizedFolderEntity>,
+        muted: Boolean,
+    ) {
+        when (intent) {
+            PendingFollowUpIntent.Cancel -> {
+                persistPendingAction(action.copy(state = PendingActionState.CANCELLED, parked = false, receiptSummary = "Cancelled by owner."))
+                val body = "Cancelled '${action.label}'. Zero files were moved or modified."
+                commandDao.insert(
+                    CommandMessageEntity(
+                        role = "RECEIPT",
+                        title = "CANCELLED // 0 FILES MOVED",
+                        body = body,
+                        toolsUsed = "pending_cancelled",
+                        permissionLevel = PermissionLevel.L0_READ.code,
+                        truthLabel = TruthLabel.VERIFIED.code,
+                        engineLabel = "PENDING ACTION",
+                        sourceCitation = "state=CANCELLED · id=${action.id}",
+                    )
+                )
+                jarvis.voice.speak(body, muted, "en")
+            }
+
+            PendingFollowUpIntent.ParkForNewChat -> {
+                persistPendingAction(action.copy(parked = true))
+                commandDao.insert(
+                    CommandMessageEntity(
+                        role = "ACTION_PLAN",
+                        title = "TASK PARKED",
+                        body = "Parked '${action.label}'. Tap the Pending chip above anytime to resume, or start a new chat now.",
+                        toolsUsed = "pending_parked",
+                        permissionLevel = PermissionLevel.L0_READ.code,
+                        truthLabel = TruthLabel.VERIFIED.code,
+                        engineLabel = "PENDING ACTION",
+                        sourceCitation = "parked=true · state=${action.state.name}",
+                    )
+                )
+            }
+
+            PendingFollowUpIntent.NotifyWhenDone -> {
+                val updated = action.copy(notifyOnDone = true, parked = false)
+                persistPendingAction(updated)
+                val notifOn = preferences.prefsFlow.first().notificationsEnabled
+                val osPermGranted = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.POST_NOTIFICATIONS,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                } else {
+                    true
+                }
+                val canNotify = notifOn && osPermGranted
+                val body = when {
+                    canNotify ->
+                        "Registered: I will dispatch a real Android notification when '${action.label}' finishes executing (after your approval). Current state: ${action.state.name}."
+                    !notifOn ->
+                        "Notification preference is OFF in Config. Enable Workflow Notifications so I can notify you when execution completes."
+                    else ->
+                        "Android notification permission (POST_NOTIFICATIONS) is NOT granted yet. Grant it in System Settings → Apps → GHOST//WORKER → Notifications to receive completion alerts."
+                }
+                commandDao.insert(
+                    CommandMessageEntity(
+                        role = "ACTION_PLAN",
+                        title = "NOTIFICATION // ${if (canNotify) "REGISTERED" else "PERMISSION OFF"}",
+                        body = body,
+                        toolsUsed = "notify_registered",
+                        permissionLevel = PermissionLevel.L0_READ.code,
+                        truthLabel = TruthLabel.VERIFIED.code,
+                        engineLabel = "PENDING ACTION",
+                        sourceCitation = "notifyOnDone=true · pref=$notifOn · osPerm=$osPermGranted · state=${action.state.name}",
+                    )
+                )
+                jarvis.voice.speak(body, muted, "en")
+            }
+
+            PendingFollowUpIntent.Status -> {
+                val status = PendingActionMachine.formatStatusReply(action)
+                val ctaTool = when (action.state) {
+                    PendingActionState.NEEDS_AUTH -> "action_auth_downloads"
+                    PendingActionState.NEEDS_SCAN -> "action_scan_downloads"
+                    PendingActionState.PLAN_READY, PendingActionState.AWAITING_APPROVAL -> "plan_lang_move:${action.id}"
+                    else -> "pending_status"
+                }
+                commandDao.insert(
+                    CommandMessageEntity(
+                        role = "ACTION_PLAN",
+                        title = "STATUS // ${action.state.name}",
+                        body = status,
+                        toolsUsed = ctaTool,
+                        permissionLevel = PermissionLevel.L0_READ.code,
+                        truthLabel = TruthLabel.VERIFIED.code,
+                        engineLabel = "PENDING ACTION",
+                        sourceCitation = "state=${action.state.name} · items=${action.planItems.size}",
+                    )
+                )
+                jarvis.voice.speak(status, muted, "en")
+            }
+
+            PendingFollowUpIntent.CheckAuthorized,
+            PendingFollowUpIntent.RequestScan,
+            PendingFollowUpIntent.Advance -> {
+                val covering = SafPathMatcher.pickBestCoveringFolder(allFolders, action.targetPath)
+                when {
+                    covering == null -> {
+                        persistPendingAction(action.copy(state = PendingActionState.NEEDS_AUTH, parked = false))
+                        val body = "No authorized SAF root covers '${action.targetPath}' yet (found ${allFolders.size} root(s): ${allFolders.joinToString { it.displayName }.ifBlank { "none" }}). Tap AUTHORIZE FOLDER and pick Download, snaptube, or SnapTube Audio."
+                        commandDao.insert(
+                            CommandMessageEntity(
+                                role = "ACTION_PLAN",
+                                title = "ACTION // AUTHORIZE ${action.targetPath.substringAfterLast('/')}",
+                                body = body,
+                                toolsUsed = "action_auth_downloads",
+                                permissionLevel = PermissionLevel.L0_READ.code,
+                                truthLabel = TruthLabel.VERIFIED.code,
+                                engineLabel = "PENDING ACTION",
+                                sourceCitation = "state=NEEDS_AUTH · registry=${allFolders.size}",
+                            )
+                        )
+                        jarvis.voice.speak(body, muted, "en")
+                    }
+                    intent == PendingFollowUpIntent.RequestScan || action.state in setOf(PendingActionState.NEEDS_AUTH, PendingActionState.NEEDS_SCAN) -> {
+                        scanFolderById(covering.id, "PENDING_ACTION_SCAN")
+                        buildLanguagePlanForAction(action.copy(parked = false), "en")
+                    }
+                    action.state in setOf(PendingActionState.PLAN_READY, PendingActionState.AWAITING_APPROVAL) -> {
+                        val body = "Plan is already ready (${action.planItems.size} songs). For safety I never auto-execute — tap APPROVE & MOVE on the plan card below to move files, or REJECT to cancel."
+                        commandDao.insert(
+                            CommandMessageEntity(
+                                role = "ACTION_PLAN",
+                                title = "APPROVAL REQUIRED // ${action.planItems.size} SONGS",
+                                body = body,
+                                toolsUsed = "plan_lang_move:${action.id}",
+                                permissionLevel = PermissionLevel.L3_EXEC.code,
+                                pendingOpsCount = action.planItems.size,
+                                truthLabel = TruthLabel.VERIFIED.code,
+                                engineLabel = "PENDING ACTION · L3",
+                                sourceCitation = "state=AWAITING_APPROVAL · 0 files moved yet",
+                            )
+                        )
+                        jarvis.voice.speak(body, muted, "en")
+                    }
+                    else -> {
+                        buildLanguagePlanForAction(action.copy(parked = false), "en")
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun resumeParkedPendingAction() = withContext(Dispatchers.IO) {
+        val action = _pendingAction.value ?: return@withContext
+        persistPendingAction(action.copy(parked = false))
+        buildLanguagePlanForAction(action.copy(parked = false), "en")
+    }
+
+    suspend fun overridePlanItemLanguage(docUri: String, newCategory: String) = withContext(Dispatchers.IO) {
+        val action = _pendingAction.value ?: return@withContext
+        val updatedItems = action.planItems.map { item ->
+            if (item.documentUri == docUri) {
+                item.copy(category = newCategory, confidence = "OWNER", reason = "Manually set by owner")
+            } else item
+        }
+        persistPendingAction(action.copy(planItems = updatedItems))
+    }
+
+    private suspend fun buildLanguagePlanForAction(action: PendingAction, language: String) {
+        val allFolders = folderDao.getAll()
+        val prefs = preferences.prefsFlow.first()
+        val covering = SafPathMatcher.pickBestCoveringFolder(allFolders, action.targetPath)
+        if (covering == null) {
+            persistPendingAction(action.copy(state = PendingActionState.NEEDS_AUTH))
+            val body = "No authorized SAF folder covers '${action.targetPath}' yet. Tap AUTHORIZE FOLDER and select Download, snaptube, or SnapTube Audio. Zero files moved."
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "ACTION_PLAN",
+                    title = "ACTION // AUTHORIZE FOLDER",
+                    body = body,
+                    toolsUsed = "action_auth_downloads",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.VERIFIED.code,
+                    engineLabel = "SAF REGISTRY",
+                    sourceCitation = "target=${action.targetPath} · matched=none",
+                )
+            )
+            jarvis.voice.speak(body, prefs.ttsMuted, language)
+            return
+        }
+
+        val permState = getFolderPermissionLabel(covering.treeUri)
+        val rawFolderFiles = fileDao.getByFolder(covering.id)
+        if (rawFolderFiles.isEmpty()) {
+            persistPendingAction(
+                action.copy(
+                    state = PendingActionState.NEEDS_SCAN,
+                    matchedFolderId = covering.id,
+                    matchedFolderUri = covering.treeUri,
+                    matchedFolderName = covering.displayName,
+                )
+            )
+            val body = "Authorized '${covering.displayName}' ($permState), but 0 files are indexed yet. Tap SCAN NOW to count real audio files."
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "ACTION_PLAN",
+                    title = "ACTION // SCAN ${covering.displayName.uppercase(java.util.Locale.US)}",
+                    body = body,
+                    toolsUsed = "action_scan_downloads",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.VERIFIED.code,
+                    engineLabel = "SAF REGISTRY",
+                    sourceCitation = "folder=${covering.displayName} · $permState",
+                )
+            )
+            jarvis.voice.speak(body, prefs.ttsMuted, language)
+            return
+        }
+
+        // Canonical dedupe + narrow to nested subpath if owner granted a parent (e.g. `snaptube` covering `snaptube audio`)
+        val uniqueInFolder = SafPathMatcher.dedupeCanonicalFiles(rawFolderFiles)
+        val subRel = SafPathMatcher.relativeSubpathInside(covering, action.targetPath)
+        val scopedFiles = if (subRel.isNotBlank()) {
+            val narrow = uniqueInFolder.filter { f ->
+                val normRel = SafPathMatcher.normalizeSegments(f.relativePath)
+                normRel.contains(subRel.lowercase(java.util.Locale.US))
+            }
+            narrow.ifEmpty { uniqueInFolder }
+        } else {
+            uniqueInFolder
+        }
+
+        val audioExts = setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus")
+        val targetCatNames = action.categories.map { it.lowercase(java.util.Locale.US) }.toSet()
+        val songs = scopedFiles.filter { f ->
+            val isAudio = f.category == FileCategory.AUDIO.name || f.extension.lowercase(java.util.Locale.US) in audioExts
+            val firstFolder = f.relativePath.substringBefore('/', "").lowercase(java.util.Locale.US)
+            val alreadySorted = firstFolder in targetCatNames || action.categories.any { c ->
+                f.relativePath.contains("/$c/", ignoreCase = true)
+            }
+            isAudio && !alreadySorted
+        }
+
+        if (songs.isEmpty()) {
+            persistPendingAction(
+                action.copy(
+                    state = PendingActionState.DONE,
+                    matchedFolderId = covering.id,
+                    matchedFolderUri = covering.treeUri,
+                    matchedFolderName = covering.displayName,
+                    totalIndexedInScope = scopedFiles.size,
+                    planItems = emptyList(),
+                    receiptSummary = "Verified ${covering.displayName} (${scopedFiles.size} unique files): 0 unsorted audio files found — nothing moved.",
+                )
+            )
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "RECEIPT",
+                    title = "VERIFIED // 0 UNSORTED SONGS",
+                    body = "Verified '${covering.displayName}' ($permState, ${scopedFiles.size} unique files). Found 0 unsorted audio files to move — nothing changed.",
+                    toolsUsed = "receipt_noop",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.VERIFIED.code,
+                    engineLabel = "LANGUAGE ORGANIZER",
+                    sourceCitation = "folder=${covering.displayName} · unique=${scopedFiles.size}",
+                )
+            )
+            return
+        }
+
+        // Classify songs (limit expensive MMR metadata probe to first 40 files so plan stays fast on phone)
+        val planItems = songs.mapIndexed { idx, f ->
+            val (title, artist, genre) = if (idx < 40) scanner.readAudioMetadata(f.documentUri) else Triple(null, null, null)
+            val cls = MusicLanguageClassifier.classify(
+                fileName = f.name,
+                metaTitle = title,
+                metaArtist = artist,
+                metaLanguage = genre,
+            )
+            val chosen = if (cls.language.folderName in action.categories) cls.language.folderName else "Unknown"
+            PendingPlanItem(
+                documentUri = f.documentUri,
+                fileId = f.id,
+                fileName = f.name,
+                sizeBytes = f.sizeBytes,
+                lastModified = f.lastModified,
+                relativePath = f.relativePath,
+                category = chosen,
+                confidence = cls.confidence,
+                reason = cls.reason,
+            )
+        }
+
+        val updatedPa = action.copy(
+            state = PendingActionState.AWAITING_APPROVAL,
+            matchedFolderId = covering.id,
+            matchedFolderUri = covering.treeUri,
+            matchedFolderName = covering.displayName,
+            totalIndexedInScope = scopedFiles.size,
+            planItems = planItems,
+        )
+        persistPendingAction(updatedPa)
+
+        val grouped = planItems.groupingBy { it.category }.eachCount()
+        val breakdown = action.categories.joinToString(" · ") { "$it: ${grouped[it] ?: 0}" }
+        val totalBytes = planItems.sumOf { it.sizeBytes }
+        val preview = planItems.take(10).joinToString("\n") {
+            "• [${it.category} · ${it.confidence}] ${it.fileName} (${Formatters.bytes(it.sizeBytes)})"
+        }
+        val extra = if (planItems.size > 10) "\n…and ${planItems.size - 10} more song(s)" else ""
+
+        val body = buildString {
+            append("Plan ready — approval required (0 files moved yet).\n")
+            append("Root: ${covering.displayName} ($permState) · ${planItems.size} unique song(s) (${Formatters.bytes(totalBytes)})\n")
+            append("Groups: $breakdown\n")
+            append("Safety: Ambiguous Latin titles stay in Unknown (never guess-moved). Skip/rename on collision, zero silent overwrite. Undo uses SAF moveDocument where provider supports it.\n\n")
+            append(preview)
+            append(extra)
+        }
+        commandDao.insert(
+            CommandMessageEntity(
+                role = "ACTION_PLAN",
+                title = "PLAN READY // ${planItems.size} SONGS BY LANGUAGE",
+                body = body,
+                toolsUsed = "plan_lang_move:${updatedPa.id}",
+                permissionLevel = PermissionLevel.L3_EXEC.code,
+                pendingOpsCount = planItems.size,
+                truthLabel = TruthLabel.VERIFIED.code,
+                engineLabel = "LANGUAGE ORGANIZER · L3",
+                sourceCitation = "root=${covering.displayName} · $permState · unique=${planItems.size}",
+            )
+        )
+        jarvis.voice.speak("Plan ready: ${planItems.size} songs classified by language. Zero files moved yet — review categories and tap Approve to move.", prefs.ttsMuted, language)
+    }
+
+    suspend fun executePendingLanguagePlan(actionId: String): String = withContext(Dispatchers.IO) {
+        val action = _pendingAction.value?.takeIf { it.id == actionId }
+            ?: return@withContext "No matching pending language plan found."
+        val treeUri = action.matchedFolderUri ?: return@withContext "Authorized folder URI missing."
+        val prefs = preferences.prefsFlow.first()
+
+        persistPendingAction(action.copy(state = PendingActionState.EXECUTING))
+        val subBase = action.matchedFolderId?.let { id ->
+            folderDao.getAll().firstOrNull { it.id == id }?.let { SafPathMatcher.relativeSubpathInside(it, action.targetPath) }
+        }.orEmpty()
+
+        val beforeCount = fileDao.getAll().size
+        var moved = 0
+        var failed = 0
+        val undoOpIds = mutableListOf<Long>()
+        val movedByCat = mutableMapOf<String, Int>()
+        val failureNotes = mutableListOf<String>()
+
+        for (item in action.planItems) {
+            val destSub = if (subBase.isNotBlank()) "$subBase/${item.category}" else item.category
+            val res = scanner.moveDocumentIntoSubfolder(
+                treeUriString = treeUri,
+                docUriString = item.documentUri,
+                subfolderName = destSub,
+                sourceRelativePath = item.relativePath,
+            )
+            if (res.success) {
+                moved++
+                movedByCat[item.category] = (movedByCat[item.category] ?: 0) + 1
+                val opId = operationDao.insert(
+                    PendingOperationEntity(
+                        operationType = OperationType.MOVE.name,
+                        permissionLevel = PermissionLevel.L3_EXEC.code,
+                        status = OperationStatus.EXECUTED.name,
+                        title = "Move ${item.fileName} → $destSub/",
+                        rationale = "Approved language organize (${item.confidence}: ${item.reason})",
+                        targetFileId = item.fileId,
+                        targetUri = item.documentUri,
+                        targetName = item.fileName,
+                        secondaryTargetUri = treeUri,
+                        proposedValue = destSub,
+                        rollbackToken = res.rollbackToken,
+                        canRollback = res.canRollback,
+                        executionResult = res.message,
+                        resolvedAt = System.currentTimeMillis(),
+                    )
+                )
+                if (res.canRollback) undoOpIds.add(opId)
+            } else {
+                failed++
+                failureNotes.add("${item.fileName}: ${res.message}")
+            }
+        }
+
+        // Re-scan to verify real post-move counts
+        action.matchedFolderId?.let { id ->
+            folderDao.getAll().firstOrNull { it.id == id }?.let {
+                runCatching { scanFolderInternal(it, "POST_LANG_MOVE_VERIFY") }
+            }
+        }
+        val afterCount = fileDao.getAll().size
+        val catSummary = movedByCat.entries.joinToString(" · ") { "${it.key}: ${it.value}" }.ifBlank { "none" }
+        val receipt = buildString {
+            append("RECEIPT — $moved moved, $failed failed/skipped (before=$beforeCount, after=$afterCount indexed).\n")
+            append("Moved by language: $catSummary\n")
+            if (undoOpIds.isNotEmpty()) {
+                append("Undo available for ${undoOpIds.size} file(s) via SAF moveDocument.")
+            } else if (moved > 0) {
+                append("Note: Provider did not return reversible move tokens, so auto-undo is unavailable.")
+            }
+            if (failureNotes.isNotEmpty()) {
+                append("\nFailures:\n")
+                append(failureNotes.take(6).joinToString("\n") { "• $it" })
+            }
+        }
+        val undoCsv = undoOpIds.joinToString(",")
+        persistPendingAction(
+            action.copy(
+                state = if (moved > 0 || failed == 0) PendingActionState.DONE else PendingActionState.FAILED,
+                receiptSummary = receipt,
+                undoOpIdsCsv = undoCsv,
+            )
+        )
+        commandDao.insert(
+            CommandMessageEntity(
+                role = "RECEIPT",
+                title = "RECEIPT // $moved MOVED · $failed SKIPPED",
+                body = receipt,
+                toolsUsed = if (undoCsv.isNotBlank()) "receipt_undo:$undoCsv" else "receipt_done",
+                permissionLevel = PermissionLevel.L3_EXEC.code,
+                truthLabel = TruthLabel.VERIFIED.code,
+                engineLabel = "LANGUAGE ORGANIZER",
+                sourceCitation = "before=$beforeCount · after=$afterCount · $catSummary",
+            )
+        )
+        if (prefs.notificationsEnabled || action.notifyOnDone) {
+            GhostNotifier.post(
+                context = context,
+                id = 7400,
+                title = "GHOST//WORKER · Music Organized",
+                message = "$moved moved ($catSummary), $failed skipped.",
+            )
+        }
+        jarvis.voice.speak("Done. Moved $moved songs by language, skipped $failed.", prefs.ttsMuted, "en")
+        receipt
+    }
+
+    suspend fun rejectPendingLanguagePlan(actionId: String) = withContext(Dispatchers.IO) {
+        val action = _pendingAction.value?.takeIf { it.id == actionId } ?: return@withContext
+        persistPendingAction(action.copy(state = PendingActionState.CANCELLED, receiptSummary = "Rejected by owner — 0 files moved."))
+        commandDao.insert(
+            CommandMessageEntity(
+                role = "RECEIPT",
+                title = "CANCELLED // 0 FILES MOVED",
+                body = "Rejected language organize plan for '${action.targetPath}'. Zero files were moved or modified.",
+                toolsUsed = "receipt_rejected",
+                permissionLevel = PermissionLevel.L0_READ.code,
+                truthLabel = TruthLabel.VERIFIED.code,
+                engineLabel = "GUARDIAN",
+                sourceCitation = "owner rejected approval card",
+            )
+        )
+    }
+
     private suspend fun planOrganizeFolder(
         folderHint: String,
         targetCategory: FileCategory,
@@ -1001,10 +1608,7 @@ class GhostRepository(
         allFolders: List<AuthorizedFolderEntity>,
         muted: Boolean,
     ) {
-        val matchingFolder = allFolders.firstOrNull { f ->
-            f.displayName.contains(folderHint, ignoreCase = true) ||
-                f.treeUri.contains(folderHint, ignoreCase = true)
-        }
+        val matchingFolder = SafPathMatcher.pickBestCoveringFolder(allFolders, folderHint)
         val subfolderName = when (targetCategory) {
             FileCategory.AUDIO -> "Music"
             FileCategory.IMAGE -> "Images"
@@ -1404,10 +2008,12 @@ class GhostRepository(
                     if (isNativeTarget) {
                         ExecutionOutcome(false, "Native move outside SAF not enabled in this plan.")
                     } else {
+                        val rel = op.targetFileId?.let { id -> fileDao.getAll().firstOrNull { it.id == id }?.relativePath }.orEmpty()
                         scanner.moveDocumentIntoSubfolder(
                             treeUriString = op.secondaryTargetUri.orEmpty(),
                             docUriString = targetUri.orEmpty(),
                             subfolderName = op.proposedValue.orEmpty().ifBlank { "Music" },
+                            sourceRelativePath = rel,
                         )
                     }
                 }
@@ -1512,13 +2118,22 @@ class GhostRepository(
     }
 
     suspend fun proposeRename(file: IndexedFileEntity, newName: String) {
+        // Idempotency guard: never queue duplicate PENDING rename for the same target + value
+        val dupPending = operationDao.getAll().any {
+            it.status == OperationStatus.PENDING.name &&
+                it.operationType == OperationType.RENAME.name &&
+                it.targetUri == file.documentUri &&
+                it.proposedValue == newName
+        }
+        if (dupPending) return
+
         operationDao.insert(
             PendingOperationEntity(
                 operationType = OperationType.RENAME.name,
                 permissionLevel = PermissionLevel.L3_EXEC.name,
                 status = OperationStatus.PENDING.name,
                 title = "Rename: ${file.name}",
-                rationale = "User-requested rename → '$newName'. Zero silent overwrite.",
+                rationale = "User-requested rename → '$newName'. Zero silent overwrite. Source: ${file.relativePath}",
                 targetFileId = file.id,
                 targetUri = file.documentUri,
                 targetName = file.name,
@@ -1538,13 +2153,34 @@ class GhostRepository(
     }
 
     suspend fun proposeDelete(file: IndexedFileEntity) {
+        // Overlapping-root safety: NEVER allow deleting an overlapping-root mirror entry as a "duplicate"
+        val allFiles = fileDao.getAll()
+        val mirrorIds = SafPathMatcher.findOverlappingMirrorIds(allFiles)
+        if (file.id in mirrorIds) {
+            logEvent(
+                AgentPipelineStage.VERIFY,
+                LogSeverity.SECURITY,
+                PermissionLevel.L4_RESTRICTED,
+                "DEDUPE_GUARD",
+                "Blocked delete proposal for '${file.name}': overlapping-root mirror entry detected (same physical file indexed twice).",
+            )
+            return
+        }
+        // Idempotency guard
+        val dupPending = operationDao.getAll().any {
+            it.status == OperationStatus.PENDING.name &&
+                it.operationType == OperationType.DELETE.name &&
+                it.targetUri == file.documentUri
+        }
+        if (dupPending) return
+
         operationDao.insert(
             PendingOperationEntity(
                 operationType = OperationType.DELETE.name,
                 permissionLevel = PermissionLevel.L4_RESTRICTED.name,
                 status = OperationStatus.PENDING.name,
                 title = "Delete: ${file.name}",
-                rationale = "Permanent SAF deletion requested. Requires explicit L4 double-confirmation.",
+                rationale = "Permanent SAF deletion requested (${file.relativePath}). Requires explicit L4 double-confirmation.",
                 targetFileId = file.id,
                 targetUri = file.documentUri,
                 targetName = file.name,

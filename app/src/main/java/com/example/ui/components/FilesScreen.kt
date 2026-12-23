@@ -46,6 +46,8 @@ import com.example.core.common.Formatters
 import com.example.core.storage.FileSortOrder
 import com.example.core.storage.NativeDirEntry
 import com.example.core.storage.NativeDirListing
+import com.example.core.storage.RootOverlapWarning
+import com.example.core.storage.SafPathMatcher
 import com.example.core.storage.ScanProgress
 import com.example.data.local.database.AuthorizedFolderEntity
 import com.example.data.local.database.IndexedFileEntity
@@ -98,6 +100,10 @@ fun FilesScreen(
     onProposeRename: (IndexedFileEntity, String) -> Unit,
     onProposeDelete: (IndexedFileEntity) -> Unit,
     onGenerateReport: () -> Unit,
+    overlappingRoots: List<RootOverlapWarning> = emptyList(),
+    rawIndexCount: Int = files.size,
+    getPermissionLabel: (String) -> String = { if (it.startsWith("file://")) "ALL FILES" else "SAF" },
+    onKeepDeepestRoot: (RootOverlapWarning) -> Unit = {},
 ) {
     var mode by remember(allFilesAccessGranted) {
         mutableStateOf(if (allFilesAccessGranted) FilesViewMode.BROWSER else FilesViewMode.INDEX)
@@ -260,6 +266,22 @@ fun FilesScreen(
             }
         }
 
+        if (overlappingRoots.isNotEmpty()) {
+            items(overlappingRoots, key = { "overlap_${it.parentFolderId}_${it.childFolderId}" }) { w ->
+                GhostPanel(borderColor = SignalAmber, backgroundColor = SignalAmberDim, padding = 10.dp) {
+                    Text("OVERLAPPING ROOTS DETECTED", style = MaterialTheme.typography.labelLarge, color = SignalAmber)
+                    Spacer(Modifier.height(4.dp))
+                    Text(w.message, style = MaterialTheme.typography.bodySmall, color = GlyphWhite)
+                    Spacer(Modifier.height(6.dp))
+                    GhostActionButton(
+                        label = "KEEP '${w.childName.uppercase(Locale.US)}' ONLY (REMOVE PARENT)",
+                        onClick = { onKeepDeepestRoot(w) },
+                        modifier = Modifier.fillMaxWidth().testTag("keep_deepest_root_${w.childFolderId}"),
+                    )
+                }
+            }
+        }
+
         if (folders.isEmpty()) {
             item {
                 GhostPanel {
@@ -271,6 +293,13 @@ fun FilesScreen(
         } else {
             items(folders, key = { "folder_${it.id}" }) { folder ->
                 val isNative = folder.treeUri.startsWith("file://")
+                val permLabel = getPermissionLabel(folder.treeUri)
+                val pathHint = SafPathMatcher.extractCanonicalPath(folder.treeUri, folder.displayName)
+                val permColor = when {
+                    permLabel.contains("R/W") || permLabel.contains("ALL FILES") -> SignalGreen
+                    permLabel.contains("READ-ONLY") -> SignalAmber
+                    else -> SignalRed
+                }
                 GhostPanel(padding = 12.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -289,15 +318,17 @@ fun FilesScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(folder.displayName, style = MaterialTheme.typography.titleMedium, color = GlyphWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     SignalBadge(
-                                        text = if (isNative) "ALL FILES" else "SAF",
-                                        color = if (isNative) SignalGreen else SignalCyan,
+                                        text = permLabel,
+                                        color = permColor,
                                         backgroundColor = SurfacePanel,
                                     )
                                 }
                                 Text(
-                                    text = "${folder.lastScanFileCount} files · ${folder.lastScanAt?.let { Formatters.dateTime(it) } ?: "Not scanned"}",
+                                    text = "Path: $pathHint · ${folder.lastScanFileCount} files · ${folder.lastScanAt?.let { Formatters.dateTime(it) } ?: "Not scanned"}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = GlyphGrey,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -324,7 +355,7 @@ fun FilesScreen(
                     onClick = { if (allFilesAccessGranted) mode = FilesViewMode.BROWSER else onRequestAllFilesAccess() },
                 )
                 GhostChipButton(
-                    label = "INDEX (${files.size})",
+                    label = if (rawIndexCount != files.size) "UNIQUE (${files.size} / $rawIndexCount raw)" else "UNIQUE (${files.size})",
                     selected = mode == FilesViewMode.INDEX,
                     onClick = { mode = FilesViewMode.INDEX },
                 )

@@ -142,6 +142,9 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
     val dndWarning by viewModel.dndWarning.collectAsStateWithLifecycle()
     val prefillBenchmarks by viewModel.prefillBenchmarks.collectAsStateWithLifecycle()
+    val pendingAction by viewModel.pendingAction.collectAsStateWithLifecycle()
+    val overlappingRoots by viewModel.overlappingRoots.collectAsStateWithLifecycle()
+    val uniqueFiles by viewModel.uniqueFiles.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -406,12 +409,12 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     modelState = modelState,
                                     userPrefs = userPrefs,
                                     folders = folders,
-                                    fileCount = files.size,
+                                    fileCount = uniqueFiles.size,
                                     extractedCount = documents.size,
                                     pendingCount = pendingCount,
                                     executedCount = executedCount,
                                     duplicateCount = duplicates.size,
-                                    indexedBytes = files.sumOf { it.sizeBytes },
+                                    indexedBytes = uniqueFiles.sumOf { it.sizeBytes },
                                     hardware = hardware,
                                     recentLogs = logs,
                                     onScanAll = { viewModel.scanAllFolders() },
@@ -427,7 +430,7 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
 
                                 GhostTab.FILES -> FilesScreen(
                                     folders = folders,
-                                    files = files,
+                                    files = uniqueFiles,
                                     duplicates = duplicates,
                                     isScanning = isScanning,
                                     scanProgress = scanProgress,
@@ -452,6 +455,10 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                         viewModel.submitCommand("Create a report of my largest files.")
                                         viewModel.selectTab(GhostTab.BRAIN)
                                     },
+                                    overlappingRoots = overlappingRoots,
+                                    rawIndexCount = files.size,
+                                    getPermissionLabel = { viewModel.getFolderPermissionLabel(it) },
+                                    onKeepDeepestRoot = { viewModel.keepDeepestRootOnly(it) },
                                 )
 
                                 GhostTab.BRAIN -> BrainScreen(
@@ -484,6 +491,11 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onApproveMovePlan = { viewModel.approveMovePlanBatch(it) },
                                     onRejectMovePlan = { viewModel.rejectMovePlanBatch(it) },
                                     onUndoMoveBatch = { viewModel.undoMoveBatch(it) },
+                                    pendingAction = pendingAction,
+                                    onResumePendingAction = { viewModel.resumeParkedPendingAction() },
+                                    onOverridePlanLanguage = { uri, cat -> viewModel.overridePlanItemLanguage(uri, cat) },
+                                    onApproveLanguagePlan = { viewModel.approveLanguagePlan(it) },
+                                    onRejectLanguagePlan = { viewModel.rejectLanguagePlan(it) },
                                 )
 
                                 GhostTab.WORKFLOWS -> WorkflowsScreen(

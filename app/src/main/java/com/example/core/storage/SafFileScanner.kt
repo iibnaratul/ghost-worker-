@@ -48,7 +48,7 @@ class SafFileScanner(private val context: Context) {
             ext in setOf("txt", "md", "markdown", "doc", "docx", "rtf", "odt") -> FileCategory.DOCUMENT
             ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "bmp", "svg") || mime.startsWith("image/") -> FileCategory.IMAGE
             ext in setOf("mp4", "mkv", "mov", "avi", "webm") || mime.startsWith("video/") -> FileCategory.VIDEO
-            ext in setOf("mp3", "wav", "flac", "ogg", "m4a", "aac") || mime.startsWith("audio/") -> FileCategory.AUDIO
+            ext in setOf("mp3", "wav", "flac", "ogg", "m4a", "aac", "opus") || mime.startsWith("audio/") -> FileCategory.AUDIO
             ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2") -> FileCategory.ARCHIVE
             ext in setOf("kt", "java", "py", "js", "ts", "c", "cpp", "h", "rs", "go", "sh", "xml", "html", "css", "yaml", "yml", "toml", "gradle") -> FileCategory.CODE
             ext in setOf("csv", "json", "tsv", "sql", "db", "sqlite", "gguf") -> FileCategory.DATA
@@ -278,24 +278,54 @@ class SafFileScanner(private val context: Context) {
             }
         }
 
+    fun readAudioMetadata(uriString: String): Triple<String?, String?, String?> {
+        val mmr = android.media.MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(context, Uri.parse(uriString))
+            val title = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE)
+            val artist = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST)
+            // No universal language metadata key on all API levels; genre occasionally hints language
+            val genre = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_GENRE)
+            Triple(title, artist, genre)
+        } catch (_: Exception) {
+            Triple(null, null, null)
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    private fun resolveNestedDir(root: DocumentFile, relativePath: String, createMissing: Boolean): DocumentFile? {
+        val parts = relativePath.replace('\\', '/').split('/').map { it.trim() }.filter { it.isNotEmpty() && it != "." }
+        var cur: DocumentFile = root
+        for (part in parts) {
+            val safePart = Formatters.sanitizeFileName(part).ifBlank { part }
+            val existing = cur.findFile(part)?.takeIf { it.isDirectory }
+                ?: cur.findFile(safePart)?.takeIf { it.isDirectory }
+            cur = existing
+                ?: (if (createMissing) cur.createDirectory(safePart) else null)
+                ?: return null
+        }
+        return cur
+    }
+
     /**
-     * Moves a SAF document into [subfolderName] under [treeUriString] using DocumentsContract.moveDocument.
+     * Moves a SAF document into [subfolderName] (supports nested path like `SnapTube Audio/Bangla`)
+     * under [treeUriString] using DocumentsContract.moveDocument.
+     * Resolves the real source parent document URI for files inside nested folders.
      * Never silently overwrites: resolves name collisions by appending a numeric suffix when needed.
-     * Records "originalParentUri|destParentUri" as rollbackToken when reversible.
      */
     suspend fun moveDocumentIntoSubfolder(
         treeUriString: String,
         docUriString: String,
         subfolderName: String,
+        sourceRelativePath: String = "",
     ): ExecutionOutcome = withContext(Dispatchers.IO) {
         try {
             val treeUri = Uri.parse(treeUriString)
             val root = DocumentFile.fromTreeUri(context, treeUri)
                 ?: return@withContext ExecutionOutcome(false, "Cannot access authorized SAF folder tree.")
-            val safeFolder = Formatters.sanitizeFileName(subfolderName).ifBlank { "Music" }
-            val destDir = root.findFile(safeFolder)?.takeIf { it.isDirectory }
-                ?: root.createDirectory(safeFolder)
-                ?: return@withContext ExecutionOutcome(false, "Provider refused creating '$safeFolder/' folder.")
+            val destDir = resolveNestedDir(root, subfolderName.ifBlank { "Music" }, createMissing = true)
+                ?: return@withContext ExecutionOutcome(false, "Provider refused creating '$subfolderName/' folder.")
 
             val srcDocUri = Uri.parse(docUriString)
             val srcDoc = DocumentFile.fromSingleUri(context, srcDocUri)
@@ -307,7 +337,7 @@ class SafFileScanner(private val context: Context) {
 
             // Skip if file already lives inside destination folder
             if (destDir.findFile(fileName)?.uri?.toString() == docUriString) {
-                return@withContext ExecutionOutcome(true, "'$fileName' is already inside $safeFolder/.", canRollback = false)
+                return@withContext ExecutionOutcome(true, "'$fileName' is already inside $subfolderName/.", canRollback = false)
             }
 
             // Collision protection: never overwrite silently
@@ -321,25 +351,36 @@ class SafFileScanner(private val context: Context) {
                 if (!srcDoc.renameTo(uniqueName)) {
                     return@withContext ExecutionOutcome(
                         false,
-                        "Skipped '$fileName': name collision in $safeFolder/ and provider refused rename (no overwrite)."
+                        "Skipped '$fileName': name collision in $subfolderName/ and provider refused rename (no overwrite)."
                     )
                 }
                 renamedNote = " (renamed to $uniqueName to avoid overwrite)"
             }
 
-            val rootDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
-            val sourceParentUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            // Resolve true source parent URI (supports files living in nested subfolders like SnapTube Audio/)
+            val relParent = sourceRelativePath.replace('\\', '/').substringBeforeLast('/', "")
+                .takeIf { sourceRelativePath.contains('/') }
+                .orEmpty()
+            val parentDocUri = if (relParent.isNotBlank()) {
+                resolveNestedDir(root, relParent, createMissing = false)?.uri
+            } else {
+                null
+            } ?: run {
+                val rootDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            }
+
             val movedUri = android.provider.DocumentsContract.moveDocument(
                 context.contentResolver,
                 srcDoc.uri,
-                sourceParentUri,
+                parentDocUri,
                 destDir.uri,
             )
             if (movedUri != null) {
-                val rollback = "${movedUri}|${destDir.uri}|$sourceParentUri"
+                val rollback = "${movedUri}|${destDir.uri}|$parentDocUri"
                 ExecutionOutcome(
                     success = true,
-                    message = "Moved '$fileName' → $safeFolder/$renamedNote",
+                    message = "Moved '$fileName' → $subfolderName/$renamedNote",
                     rollbackToken = rollback,
                     canRollback = true,
                 )
@@ -470,8 +511,14 @@ class SafFileScanner(private val context: Context) {
         )
     }
 
+    /**
+     * Finds TRUE duplicate clusters only:
+     * Deduplicates entries representing the exact same physical file across overlapping roots first,
+     * so authorizing both `snaptube` and `SnapTube Audio` NEVER reports 500 false duplicates.
+     */
     fun findDuplicateGroups(files: List<IndexedFileEntity>): List<DuplicateGroup> {
-        return files
+        val uniquePhysical = SafPathMatcher.dedupeCanonicalFiles(files)
+        return uniquePhysical
             .filter { !it.sha256.isNullOrBlank() && it.sizeBytes > 0L }
             .groupBy { it.sha256!! }
             .filter { (_, group) -> group.size >= 2 }
@@ -490,7 +537,8 @@ class SafFileScanner(private val context: Context) {
     }
 
     fun computeStorageBreakdown(files: List<IndexedFileEntity>): List<StorageBreakdownItem> {
-        return files
+        val uniquePhysical = SafPathMatcher.dedupeCanonicalFiles(files)
+        return uniquePhysical
             .groupBy { runCatching { FileCategory.valueOf(it.category) }.getOrDefault(FileCategory.OTHER) }
             .map { (cat, list) ->
                 StorageBreakdownItem(

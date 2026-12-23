@@ -21,7 +21,7 @@ data class GhostUserPrefs(
     val batchSize: Int = 16,
     val ubatchSize: Int = 16,
     val flashAttnCode: Int = -1, // -1=AUTO (proven default), 0=DISABLED, 1=ENABLED
-    val keepModelLoaded: Boolean = false,
+    val keepModelLoaded: Boolean = true,
     val watcherEnabled: Boolean = false,
     val scanIntervalMinutes: Int = 60,
     val strictApprovalMode: Boolean = true,
@@ -36,6 +36,7 @@ data class GhostUserPrefs(
     val experimentalWakeWord: Boolean = false,
     val lastBackupAt: Long? = null,
     val skippedCuriosityCsv: String = "",
+    val pendingActionRaw: String = "",
 )
 
 class GhostPreferences(private val context: Context) {
@@ -63,6 +64,7 @@ class GhostPreferences(private val context: Context) {
         val EXP_WAKE_WORD = booleanPreferencesKey("exp_wake_word")
         val LAST_BACKUP_AT = longPreferencesKey("last_backup_at")
         val SKIPPED_CURIOSITY_CSV = stringPreferencesKey("skipped_curiosity_csv")
+        val PENDING_ACTION_RAW = stringPreferencesKey("pending_action_raw")
     }
 
     val prefsFlow: Flow<GhostUserPrefs> = context.ghostDataStore.data.map { p ->
@@ -75,7 +77,7 @@ class GhostPreferences(private val context: Context) {
             batchSize = p[Keys.BATCH_SIZE] ?: 16,
             ubatchSize = p[Keys.UBATCH_SIZE] ?: 16,
             flashAttnCode = p[Keys.FLASH_ATTN_CODE] ?: -1,
-            keepModelLoaded = p[Keys.KEEP_MODEL_LOADED] ?: false,
+            keepModelLoaded = p[Keys.KEEP_MODEL_LOADED] ?: true,
             watcherEnabled = p[Keys.WATCHER_ENABLED] ?: false,
             scanIntervalMinutes = p[Keys.SCAN_INTERVAL_MIN] ?: 60,
             strictApprovalMode = p[Keys.STRICT_APPROVAL] ?: true,
@@ -90,6 +92,7 @@ class GhostPreferences(private val context: Context) {
             experimentalWakeWord = p[Keys.EXP_WAKE_WORD] ?: false,
             lastBackupAt = p[Keys.LAST_BACKUP_AT],
             skippedCuriosityCsv = p[Keys.SKIPPED_CURIOSITY_CSV] ?: "",
+            pendingActionRaw = p[Keys.PENDING_ACTION_RAW] ?: "",
         )
     }
 
@@ -183,6 +186,13 @@ class GhostPreferences(private val context: Context) {
                 .toMutableSet()
             current.add(key)
             p[Keys.SKIPPED_CURIOSITY_CSV] = current.joinToString(",")
+        }
+    }
+
+    suspend fun setPendingActionRaw(raw: String) {
+        context.ghostDataStore.edit { p ->
+            if (raw.isBlank()) p.remove(Keys.PENDING_ACTION_RAW)
+            else p[Keys.PENDING_ACTION_RAW] = raw
         }
     }
 }

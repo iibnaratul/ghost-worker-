@@ -75,12 +75,15 @@ object ActionGrounding {
     )
 
     private val forbiddenClaimPatterns = listOf(
-        Regex("\\b(?:i have|i've|we have|we've)\\s+(?:moved|organized|organised|separated|sorted|deleted|renamed|created|turned on|turned off|sent|opened|set)\\b", RegexOption.IGNORE_CASE),
-        Regex("\\b(?:will be|has been|have been|are now|is now)\\s+(?:moved|organized|organised|separated|sorted|deleted|renamed|placed into|transferred|copied)\\b", RegexOption.IGNORE_CASE),
-        Regex("\\bi\\s+(?:will|'ll)\\s+(?:move|separate|organize|organise|sort|delete|rename|put)\\s+(?:all|your|the|every)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:i have|i've|we have|we've)\\s+(?:moved|organized|organised|separated|sorted|deleted|renamed|created|turned on|turned off|sent|opened|set|started organizing|started organising)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:will be|has been|have been|are now|is now)\\s+(?:moved|organized|organised|separated|sorted|deleted|renamed|placed into|transferred|copied|completed shortly|processed shortly)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\bi\\s+(?:will|'ll)\\s+(?:proceed|go to|move|separate|organize|organise|sort|delete|rename|put|notify|inform|alert|let you know|create the|start organizing|start organising|handle)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:i'm|i am|we're|we are)\\s+(?:currently|now|about to)\\s+(?:organizing|organising|moving|sorting|separating|scanning|creating|deleting|renaming|processing|handling)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:let's|lets)\\s+(?:get started|start|begin)\\s+(?:with\\s+)?(?:organizing|organising|moving|sorting|separating)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:proceeding with|ensuring all|this process will be completed|once (?:the )?organization is complete|once (?:it's|it is) done,? i'll notify)\\b", RegexOption.IGNORE_CASE),
         Regex("\\b(?:successfully|already)\\s+(?:moved|organized|organised|separated|deleted|renamed|sorted)\\b", RegexOption.IGNORE_CASE),
         Regex("\\bi\\s+(?:moved|deleted|renamed|separated|organized|organised)\\s+(?:all|your|the|\\d+)\\b", RegexOption.IGNORE_CASE),
-        Regex("(?:সরিয়ে ফেলেছি|আলাদা করে দিয়েছি|গুছিয়ে দিয়েছি|মুছে ফেলেছি|move kore diyechi|separate kore diyechi)", RegexOption.IGNORE_CASE),
+        Regex("(?:সরিয়ে ফেলেছি|আলাদা করে দিয়েছি|গুছিয়ে দিয়েছি|মুছে ফেলেছি|আমি এখন গুছাচ্ছি|কাজ শেষ হলে জানাব|move kore diyechi|separate kore diyechi)", RegexOption.IGNORE_CASE),
     )
 
     fun evaluateTurn(
@@ -207,6 +210,7 @@ object ActionGrounding {
         replyText: String,
         hasToolReceipt: Boolean,
         language: String = "en",
+        activePendingAction: PendingAction? = null,
     ): ActionClaimGuardResult {
         if (hasToolReceipt || replyText.isBlank()) {
             return ActionClaimGuardResult(flagged = false, safeBody = replyText)
@@ -214,14 +218,19 @@ object ActionGrounding {
         for (pattern in forbiddenClaimPatterns) {
             val match = pattern.find(replyText)
             if (match != null) {
+                val statusHint = if (activePendingAction != null && activePendingAction.isOpen) {
+                    " " + PendingActionMachine.formatStatusReply(activePendingAction)
+                } else {
+                    ""
+                }
                 val correction = when (language) {
-                    "bn" -> "আমি চ্যাট থেকে কোনো ফাইল বা ডিভাইস কাজ করিনি — কোনো টুল চলেনি এবং কিছুই বদলায়নি। কাজটি করতে চাইলে পরিষ্কার করে বলুন (যেমন: \"separate all music in download folder\"), আমি অনুমোদনযোগ্য প্ল্যান তৈরি করব।"
-                    "banglish" -> "Ami chat theke kono file ba device action korini — kono tool run hoyni, kichu change hoyni. Action korte chaile clearly bolo (jemon: \"separate all music in download folder\"), ami approval plan banabo."
-                    else -> "No tool ran and nothing was changed — I cannot perform or promise file/device actions in free chat. Tell me the folder and file type (for example: \"separate all music in download folder\") and I will build a real approval-gated plan."
+                    "bn" -> "আমি চ্যাট থেকে কোনো ফাইল বা ডিভাইস কাজ করিনি — কোনো টুল চলেনি এবং কিছুই বদলায়নি।$statusHint"
+                    "banglish" -> "Ami chat theke kono file ba device action korini — kono tool run hoyni, kichu change hoyni.$statusHint"
+                    else -> "No tool ran and nothing was changed — I cannot perform or promise file/device actions in free chat.$statusHint"
                 }
                 return ActionClaimGuardResult(
                     flagged = true,
-                    safeBody = correction,
+                    safeBody = correction.trim(),
                     matchedPhrase = match.value,
                 )
             }

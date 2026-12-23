@@ -20,7 +20,10 @@ import com.example.data.local.database.WorkflowRunEntity
 import com.example.data.local.preferences.GhostUserPrefs
 import com.example.data.repository.GhostRepository
 import com.example.core.jarvis.CuriosityEngine
+import com.example.core.jarvis.PendingAction
 import com.example.core.jarvis.TtsVoiceInfo
+import com.example.core.storage.RootOverlapWarning
+import com.example.core.storage.SafPathMatcher
 import com.example.data.local.database.JarvisMemoryEntity
 import com.example.data.local.database.ReminderEntity
 import com.example.data.local.database.SelfReportEntity
@@ -99,12 +102,18 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
     val dndWarning: StateFlow<String?> = repo.jarvis.voice.dndWarning
     val ttsBanglaAvailable: StateFlow<Boolean> = repo.jarvis.voice.ttsBanglaAvailable
     val prefillBenchmarks: StateFlow<Map<String, String>> = repo.prefillBenchmarks
+    val pendingAction: StateFlow<PendingAction?> = repo.pendingAction
+    val overlappingRoots: StateFlow<List<RootOverlapWarning>> = repo.overlappingRoots
 
     val folders: StateFlow<List<AuthorizedFolderEntity>> =
         repo.folders.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val files: StateFlow<List<IndexedFileEntity>> =
         repo.files.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val uniqueFiles: StateFlow<List<IndexedFileEntity>> =
+        combine(repo.files) { arr -> SafPathMatcher.dedupeCanonicalFiles(arr[0]) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val documents: StateFlow<List<DocumentIntelligenceEntity>> =
         repo.documents.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -886,6 +895,41 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
         viewModelScope.launch {
             val msg = repo.undoMoveBatch(opIdsCsv)
             emitToast(msg)
+        }
+    }
+
+    fun getFolderPermissionLabel(treeUri: String): String = repo.getFolderPermissionLabel(treeUri)
+
+    fun keepDeepestRootOnly(warning: RootOverlapWarning) {
+        viewModelScope.launch {
+            repo.keepDeepestRootOnly(warning)
+            emitToast("Removed parent root '${warning.parentName}', kept '${warning.childName}'.")
+        }
+    }
+
+    fun resumeParkedPendingAction() {
+        viewModelScope.launch {
+            repo.resumeParkedPendingAction()
+        }
+    }
+
+    fun overridePlanItemLanguage(docUri: String, newCategory: String) {
+        viewModelScope.launch {
+            repo.overridePlanItemLanguage(docUri, newCategory)
+        }
+    }
+
+    fun approveLanguagePlan(actionId: String) {
+        viewModelScope.launch {
+            val receipt = repo.executePendingLanguagePlan(actionId)
+            emitToast(receipt.lineSequence().firstOrNull() ?: "Language organize receipt recorded.")
+        }
+    }
+
+    fun rejectLanguagePlan(actionId: String) {
+        viewModelScope.launch {
+            repo.rejectPendingLanguagePlan(actionId)
+            emitToast("Rejected plan — 0 files moved.")
         }
     }
 

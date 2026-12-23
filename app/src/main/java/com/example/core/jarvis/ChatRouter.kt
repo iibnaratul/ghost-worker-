@@ -104,7 +104,8 @@ object ChatRouter {
 
     private val nameRecallPhrases = listOf(
         "what is my name", "what's my name", "whats my name", "do you know my name",
-        "who am i", "amar nam ki", "amar name ki", "আমার নাম কী", "আমার নাম কি",
+        "who am i", "who ami i", "who m i", "who i am", "do you know who i am",
+        "amar nam ki", "amar name ki", "ami ke", "আমার নাম কী", "আমার নাম কি", "আমি কে",
     )
 
     fun classify(rawInput: String): ChatRouteDecision {

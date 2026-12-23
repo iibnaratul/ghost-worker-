@@ -73,23 +73,24 @@ class AgentPlanner {
             )
         }
 
+        val mirrorIds = com.example.core.storage.SafPathMatcher.findOverlappingMirrorIds(files)
         val totalWaste = filtered.sumOf { it.totalWastedBytes }
         val ops = mutableListOf<PendingOperationEntity>()
         val sb = StringBuilder()
-        sb.appendLine("Found ${filtered.size} duplicate cluster(s), reclaimable: ${Formatters.bytes(totalWaste)}.")
+        sb.appendLine("Found ${filtered.size} true duplicate cluster(s), reclaimable: ${Formatters.bytes(totalWaste)}.")
         filtered.take(6).forEachIndexed { idx, g ->
             sb.appendLine("${idx + 1}. [${g.fileCount}x · ${Formatters.bytes(g.sizeBytes)}] ${g.fileNames.joinToString(" | ")} (hash ${Formatters.shortHash(g.sha256)})")
-            // Propose L4 delete ONLY for redundant copies, never silently!
+            // Propose L4 delete ONLY for distinct redundant physical copies, never overlapping-root mirrors!
             g.fileIds.drop(1).take(1).forEach { dupId ->
                 val f = files.find { it.id == dupId }
-                if (f != null) {
+                if (f != null && f.id !in mirrorIds) {
                     ops.add(
                         PendingOperationEntity(
                             operationType = OperationType.DELETE.name,
                             permissionLevel = PermissionLevel.L4_RESTRICTED.name,
                             status = OperationStatus.PENDING.name,
                             title = "Remove duplicate: ${f.name}",
-                            rationale = "Matches SHA-256 ${Formatters.shortHash(f.sha256)} of '${g.fileNames.first()}'. Reclaims ${Formatters.bytes(f.sizeBytes)}.",
+                            rationale = "Matches SHA-256 ${Formatters.shortHash(f.sha256)} of '${g.fileNames.first()}' (${f.relativePath}). Reclaims ${Formatters.bytes(f.sizeBytes)}.",
                             targetFileId = f.id,
                             targetUri = f.documentUri,
                             targetName = f.name,
@@ -100,6 +101,9 @@ class AgentPlanner {
                     )
                 }
             }
+        }
+        if (mirrorIds.isNotEmpty()) {
+            sb.appendLine("\nNote: Overlapping-root entries excluded (${mirrorIds.size} mirror rows) — no delete proposed for them.")
         }
         if (ops.isNotEmpty()) {
             sb.append("\nQueued ${ops.size} L4 RESTRICTED delete proposal(s) for explicit double-confirmation in APPROVALS.")

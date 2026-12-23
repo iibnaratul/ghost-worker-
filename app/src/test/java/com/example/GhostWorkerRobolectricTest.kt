@@ -92,6 +92,63 @@ class GhostWorkerRobolectricTest {
     }
 
     @Test
+    fun `saf scanner ignores overlapping root mirrors in duplicate groups`() {
+        val scanner = SafFileScanner(context)
+        val rows = mutableListOf<IndexedFileEntity>()
+        var nextId = 1L
+        for (i in 1..500) {
+            val fname = "track_$i.mp3"
+            val sha = "sha_%04d".format(i)
+            val size = 1_500_000L + i * 50L
+            rows.add(
+                IndexedFileEntity(
+                    id = nextId++,
+                    folderId = 1L,
+                    documentUri = "content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fsnaptube/document/primary%3ADownload%2Fsnaptube%2FSnapTube%20Audio%2F$fname",
+                    name = fname,
+                    relativePath = "SnapTube Audio/$fname",
+                    extension = "mp3",
+                    mimeType = "audio/mpeg",
+                    sizeBytes = size,
+                    lastModified = 1_700_000_000_000L,
+                    sha256 = sha,
+                    category = FileCategory.AUDIO.name,
+                    suggestedName = null,
+                    suggestedFolder = null,
+                )
+            )
+            rows.add(
+                IndexedFileEntity(
+                    id = nextId++,
+                    folderId = 2L,
+                    documentUri = "content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fsnaptube%2FSnapTube%20Audio/document/primary%3ADownload%2Fsnaptube%2FSnapTube%20Audio%2F$fname",
+                    name = fname,
+                    relativePath = fname,
+                    extension = "mp3",
+                    mimeType = "audio/mpeg",
+                    sizeBytes = size,
+                    lastModified = 1_700_000_000_000L,
+                    sha256 = sha,
+                    category = FileCategory.AUDIO.name,
+                    suggestedName = null,
+                    suggestedFolder = null,
+                )
+            )
+        }
+        assertTrue(scanner.findDuplicateGroups(rows).isEmpty())
+
+        val realCopy = rows.first().copy(
+            id = nextId,
+            documentUri = "content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fsnaptube/document/primary%3ADownload%2Fsnaptube%2FBackup%2Ftrack_1_copy.mp3",
+            name = "track_1_copy.mp3",
+            relativePath = "Backup/track_1_copy.mp3",
+        )
+        val found = scanner.findDuplicateGroups(rows + realCopy)
+        assertEquals(1, found.size)
+        assertEquals(2, found.first().fileCount)
+    }
+
+    @Test
     fun `document extractor detects encrypted pdf and extracts keywords dates entities`() {
         val extractor = DocumentExtractor(context)
         val encrypted = "%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj".toByteArray(Charsets.ISO_8859_1)

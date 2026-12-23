@@ -113,8 +113,8 @@ fun SettingsScreen(
                 Spacer(Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Keep Model Resident", style = MaterialTheme.typography.titleMedium, color = GlyphWhite)
-                        Text("Off recommended on 8GB RAM (lazy load/unload).", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                        Text("Keep Model Loaded", style = MaterialTheme.typography.titleMedium, color = GlyphWhite)
+                        Text("ON by default so chat stays warm between turns (Android still unloads on critical low memory).", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
                     }
                     Switch(
                         checked = prefs.keepModelLoaded,

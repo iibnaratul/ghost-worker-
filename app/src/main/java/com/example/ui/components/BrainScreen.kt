@@ -121,6 +121,11 @@ fun BrainScreen(
     onApproveMovePlan: (String) -> Unit = {},
     onRejectMovePlan: (String) -> Unit = {},
     onUndoMoveBatch: (String) -> Unit = {},
+    pendingAction: com.example.core.jarvis.PendingAction? = null,
+    onResumePendingAction: () -> Unit = {},
+    onOverridePlanLanguage: (String, String) -> Unit = { _, _ -> },
+    onApproveLanguagePlan: (String) -> Unit = {},
+    onRejectLanguagePlan: (String) -> Unit = {},
 ) {
     var input by remember { mutableStateOf("") }
     var wrongRouteTarget by remember { mutableStateOf<Pair<String, CommandMessageEntity>?>(null) }
@@ -148,6 +153,34 @@ fun BrainScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().background(OledBlack)) {
+        // Persistent PendingAction chip banner (survives restarts & model unloads)
+        if (pendingAction != null && pendingAction.isOpen) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SurfacePanel)
+                    .border(1.dp, SignalAmber)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "PENDING: ${pendingAction.label} [${pendingAction.state.name}]",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SignalAmber,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.size(8.dp))
+                GhostChipButton(
+                    label = if (pendingAction.parked) "RESUME" else "STATUS",
+                    selected = true,
+                    onClick = {
+                        if (pendingAction.parked) onResumePendingAction()
+                        else onSubmitCommand("status")
+                    },
+                )
+            }
+        }
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -479,6 +512,66 @@ fun BrainScreen(
                                     primary = true,
                                     modifier = Modifier.fillMaxWidth().testTag("action_scan_downloads_btn"),
                                 )
+                            }
+                            val langPlanId = msg.toolsUsed?.takeIf { it.startsWith("plan_lang_move:") }?.removePrefix("plan_lang_move:")
+                            if (!isUser && !langPlanId.isNullOrBlank() && pendingAction != null && pendingAction.id == langPlanId && pendingAction.planItems.isNotEmpty()) {
+                                Spacer(Modifier.height(8.dp))
+                                Text("TAP ANY SONG TO CHANGE CATEGORY BEFORE APPROVAL:", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
+                                Spacer(Modifier.height(4.dp))
+                                val cats = pendingAction.categories
+                                pendingAction.planItems.take(8).forEach { item ->
+                                    val confColor = when (item.confidence) {
+                                        "HIGH", "OWNER" -> SignalGreen
+                                        "MEDIUM" -> SignalAmber
+                                        else -> SignalRed
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "${item.fileName.take(28)} (${item.confidence})",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = GlyphGrey,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        GhostChipButton(
+                                            label = item.category,
+                                            selected = true,
+                                            accentColor = confColor,
+                                            onClick = {
+                                                val idxCur = cats.indexOf(item.category).coerceAtLeast(0)
+                                                val nextCat = cats[(idxCur + 1) % cats.size]
+                                                onOverridePlanLanguage(item.documentUri, nextCat)
+                                            },
+                                        )
+                                    }
+                                }
+                                if (pendingAction.planItems.size > 8) {
+                                    Text("…and ${pendingAction.planItems.size - 8} more song(s)", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                val handled = pendingAction.state !in setOf(
+                                    com.example.core.jarvis.PendingActionState.PLAN_READY,
+                                    com.example.core.jarvis.PendingActionState.AWAITING_APPROVAL,
+                                )
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GhostActionButton(
+                                        label = if (handled) pendingAction.state.name else "APPROVE & MOVE (${pendingAction.planItems.size})",
+                                        enabled = !handled,
+                                        primary = true,
+                                        onClick = { onApproveLanguagePlan(langPlanId) },
+                                        modifier = Modifier.weight(1f).testTag("action_approve_lang_btn"),
+                                    )
+                                    GhostActionButton(
+                                        label = "REJECT",
+                                        enabled = !handled,
+                                        destructive = true,
+                                        onClick = { onRejectLanguagePlan(langPlanId) },
+                                        modifier = Modifier.weight(1f).testTag("action_reject_lang_btn"),
+                                    )
+                                }
                             }
                             val movePlanCsv = msg.toolsUsed?.takeIf { it.startsWith("plan_move:") }?.removePrefix("plan_move:")
                             if (!isUser && !movePlanCsv.isNullOrBlank()) {
