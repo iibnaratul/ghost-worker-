@@ -24,9 +24,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.example.core.common.Formatters
+import com.example.core.jarvis.TtsVoiceInfo
 import com.example.data.local.preferences.GhostUserPrefs
 import com.example.domain.model.DeviceHardwareSnapshot
 import com.example.domain.model.ModelRuntimeState
+import com.example.domain.model.VoiceCapabilityStatus
 import com.example.ui.theme.DotMatrixDivider
 import com.example.ui.theme.GhostActionButton
 import com.example.ui.theme.GhostChipButton
@@ -54,9 +56,19 @@ fun SettingsScreen(
     onUnloadModel: () -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
+    voiceStatus: VoiceCapabilityStatus? = null,
+    availableVoices: List<TtsVoiceInfo> = emptyList(),
+    ttsSpeaking: Boolean = false,
+    onToggleTtsMute: () -> Unit = {},
+    onStopSpeaking: () -> Unit = {},
+    onUpdateVoicePrefs: (voiceEn: String?, voiceBn: String?, rate: Float?, pitch: Float?, sttLocale: String?) -> Unit = { _, _, _, _, _ -> },
+    onAuditionVoice: (voiceName: String, sampleLang: String) -> Unit = { _, _ -> },
+    onOpenSystemTtsSettings: () -> Unit = {},
 ) {
     var ctxSlider by remember(prefs.contextLength) { mutableFloatStateOf(prefs.contextLength.toFloat()) }
     var thrSlider by remember(prefs.threadCount) { mutableFloatStateOf(prefs.threadCount.toFloat()) }
+    var rateSlider by remember(prefs.ttsRate) { mutableFloatStateOf(prefs.ttsRate) }
+    var pitchSlider by remember(prefs.ttsPitch) { mutableFloatStateOf(prefs.ttsPitch) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -190,6 +202,147 @@ fun SettingsScreen(
                         colors = SwitchDefaults.colors(checkedThumbColor = OledBlack, checkedTrackColor = GlyphWhite),
                     )
                 }
+            }
+        }
+
+        // Voice Jarvis (TTS, STT, Audition & Natural Prosody)
+        item {
+            SectionHeader(title = "VOICE JARVIS (TTS & STT)", meta = if (prefs.ttsMuted) "VOICE OFF" else "VOICE ON")
+            Spacer(Modifier.height(8.dp))
+            GhostPanel {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Speak Replies Aloud (TTS)", style = MaterialTheme.typography.titleMedium, color = GlyphWhite)
+                        Text("Speaks only reply text (no chips, citations, or markdown).", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                    }
+                    Switch(
+                        checked = !prefs.ttsMuted,
+                        onCheckedChange = { wantOn -> if (wantOn == prefs.ttsMuted) onToggleTtsMute() },
+                        colors = SwitchDefaults.colors(checkedThumbColor = OledBlack, checkedTrackColor = GlyphWhite),
+                    )
+                }
+                if (ttsSpeaking) {
+                    Spacer(Modifier.height(6.dp))
+                    GhostActionButton(label = "STOP SPEAKING NOW", onClick = onStopSpeaking, destructive = true, modifier = Modifier.fillMaxWidth())
+                }
+                voiceStatus?.let { vs ->
+                    Spacer(Modifier.height(6.dp))
+                    SecurityRow(
+                        "ON-DEVICE STT",
+                        vs.sttLabelShort.ifBlank { if (vs.onDeviceSttAvailable) "ON-DEVICE" else "UNAVAILABLE" },
+                        if (vs.onDeviceSttAvailable) SignalGreen else SignalAmber,
+                    )
+                    if (vs.dndNote.isNotBlank()) {
+                        Text("NOTE: ${vs.dndNote}", style = MaterialTheme.typography.labelSmall, color = SignalAmber)
+                    }
+                    if (vs.banglaVoiceNotice.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(vs.banglaVoiceNotice, style = MaterialTheme.typography.labelSmall, color = SignalAmber)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("SPEECH RATE: ${String.format(java.util.Locale.US, "%.2fx", rateSlider)} (default 0.95x)", style = MaterialTheme.typography.labelMedium, color = GlyphWhite)
+                Slider(
+                    value = rateSlider,
+                    onValueChange = { rateSlider = it },
+                    onValueChangeFinished = { onUpdateVoicePrefs(null, null, rateSlider, null, null) },
+                    valueRange = 0.70f..1.40f,
+                    colors = SliderDefaults.colors(thumbColor = GlyphWhite, activeTrackColor = GlyphWhite, inactiveTrackColor = SurfacePanel),
+                )
+                Text("SPEECH PITCH: ${String.format(java.util.Locale.US, "%.2f", pitchSlider)} (default 1.00)", style = MaterialTheme.typography.labelMedium, color = GlyphWhite)
+                Slider(
+                    value = pitchSlider,
+                    onValueChange = { pitchSlider = it },
+                    onValueChangeFinished = { onUpdateVoicePrefs(null, null, null, pitchSlider, null) },
+                    valueRange = 0.80f..1.30f,
+                    colors = SliderDefaults.colors(thumbColor = GlyphWhite, activeTrackColor = GlyphWhite, inactiveTrackColor = SurfacePanel),
+                )
+                Spacer(Modifier.height(6.dp))
+                Text("PUSH-TO-TALK LOCALE", style = MaterialTheme.typography.labelSmall, color = GlyphGrey)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("auto" to "AUTO", "en-US" to "EN", "bn-BD" to "বাংলা").forEach { (code, label) ->
+                        GhostChipButton(
+                            label = label,
+                            selected = prefs.sttLocaleMode == code,
+                            onClick = { onUpdateVoicePrefs(null, null, null, null, code) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Experimental Wake Word (OFF)", style = MaterialTheme.typography.titleMedium, color = GlyphDim)
+                        Text("Disabled by default — always-listening drains battery and requires separate audio model.", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                    }
+                    Switch(
+                        checked = false,
+                        onCheckedChange = {},
+                        enabled = false,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                GhostActionButton(
+                    label = "OPEN SYSTEM TTS SETTINGS (GET GOOGLE TTS bn-BD / EN)",
+                    onClick = onOpenSystemTtsSettings,
+                    primary = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (availableVoices.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("INSTALLED VOICES (${availableVoices.size}) · SELECT BEST OFFLINE VOICE", style = MaterialTheme.typography.labelSmall, color = GlyphGrey)
+                    Spacer(Modifier.height(6.dp))
+                    availableVoices.take(10).forEach { v ->
+                        val isBn = v.localeTag.startsWith("bn", ignoreCase = true)
+                        val selected = if (isBn) prefs.ttsVoiceNameBn == v.name else prefs.ttsVoiceNameEn == v.name
+                        val qColor = when (v.qualityLabel) {
+                            "HIGH" -> SignalGreen
+                            "NORMAL" -> SignalAmber
+                            else -> SignalRed
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        GhostPanel(borderColor = if (selected) SignalGreen else SurfacePanel, padding = 8.dp) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${v.displayLanguage} · ${v.name.takeLast(22)}", style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        SignalBadge(text = v.qualityLabel, color = qColor, backgroundColor = SurfacePanel)
+                                        SignalBadge(
+                                            text = if (v.isNetworkRequired) "NETWORK" else "OFFLINE",
+                                            color = if (v.isNetworkRequired) SignalRed else SignalGreen,
+                                            backgroundColor = SurfacePanel,
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    GhostChipButton(
+                                        label = if (isBn) "SAMPLE" else "TEST",
+                                        selected = false,
+                                        onClick = { onAuditionVoice(v.name, if (isBn) "bn" else "en") },
+                                    )
+                                    GhostChipButton(
+                                        label = if (selected) "USED" else "USE",
+                                        selected = selected,
+                                        onClick = {
+                                            if (isBn) onUpdateVoicePrefs(null, v.name, null, null, null)
+                                            else onUpdateVoicePrefs(v.name, null, null, null, null)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Optional offline neural voice upgrade (NOT bundled): Piper / sherpa-onnx VITS English (~60 MB) or Bangla MMS/VITS (~110 MB) can sound more natural than Android's fallback voice. Requires explicit owner approval and Nothing Phone 3a RAM/latency benchmark.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GlyphDim,
+                )
             }
         }
 

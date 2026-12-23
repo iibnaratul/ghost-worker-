@@ -108,11 +108,25 @@ fun BrainScreen(
     onSaveCuriosity: (CuriosityQuestion, String) -> Unit = { _, _ -> },
     onSkipCuriosity: (String) -> Unit = {},
     ttsMuted: Boolean = true,
+    ttsSpeaking: Boolean = false,
+    sttListening: Boolean = false,
+    sttPartialText: String = "",
+    dndWarning: String? = null,
     onToggleTtsMute: () -> Unit = {},
+    onStopSpeaking: () -> Unit = {},
+    onStopListening: () -> Unit = {},
     onPushToTalk: () -> Unit = {},
+    onAuthorizeDownloads: () -> Unit = {},
+    onScanDownloads: () -> Unit = {},
+    onApproveMovePlan: (String) -> Unit = {},
+    onRejectMovePlan: (String) -> Unit = {},
+    onUndoMoveBatch: (String) -> Unit = {},
 ) {
     var input by remember { mutableStateOf("") }
     var wrongRouteTarget by remember { mutableStateOf<Pair<String, CommandMessageEntity>?>(null) }
+    var showMicRationale by remember { mutableStateOf(false) }
+    var micAskedOnce by remember { mutableStateOf(false) }
+    var actedPlanIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val listState = rememberLazyListState()
 
     val isGenerating = modelState.status == ModelRuntimeStatus.GENERATING || streamingMessage != null
@@ -336,6 +350,9 @@ fun BrainScreen(
                     val routeColor = when (routeChip) {
                         "CHAT" -> SignalCyan
                         "MEMORY" -> SignalGreen
+                        "CAPABILITY" -> SignalGreen
+                        "ACTION_PLAN" -> SignalAmber
+                        "RECEIPT" -> SignalGreen
                         "CLARIFY" -> SignalAmber
                         "HELP" -> GlyphGrey
                         else -> GlyphWhite
@@ -343,7 +360,8 @@ fun BrainScreen(
                     val prevUserPrompt = if (!isUser) {
                         commands.take(idx).lastOrNull { it.role == "USER" }?.body.orEmpty()
                     } else ""
-                    val hasMemoryUsed = msg.sourceCitation?.startsWith("memory used:") == true
+                    val hasMemoryUsed = msg.sourceCitation?.contains("memory used:") == true
+                    val hasContextTrimmed = msg.sourceCitation?.contains("context trimmed") == true
 
                     val cardModifier = if (!isUser) {
                         Modifier.combinedClickable(
@@ -402,6 +420,9 @@ fun BrainScreen(
                                     if (hasMemoryUsed) {
                                         SignalBadge(text = "MEMORY USED", color = SignalCyan, backgroundColor = SurfacePanel)
                                     }
+                                    if (hasContextTrimmed) {
+                                        SignalBadge(text = "CONTEXT TRIMMED", color = SignalAmber, backgroundColor = SurfacePanel)
+                                    }
                                     msg.engineLabel?.let { eng ->
                                         Text(eng, style = MaterialTheme.typography.labelSmall, color = GlyphDim)
                                     }
@@ -434,7 +455,73 @@ fun BrainScreen(
                                     modifier = Modifier.fillMaxWidth().testTag("brain_chat_load_cta"),
                                 )
                             }
-                            if (msg.pendingOpsCount > 0) {
+                            if (!isUser && msg.toolsUsed == "action_auth_downloads") {
+                                Spacer(Modifier.height(8.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GhostActionButton(
+                                        label = "AUTHORIZE DOWNLOADS",
+                                        onClick = onAuthorizeDownloads,
+                                        primary = true,
+                                        modifier = Modifier.weight(1f).testTag("action_auth_downloads_btn"),
+                                    )
+                                    GhostActionButton(
+                                        label = "SCAN NOW",
+                                        onClick = onScanDownloads,
+                                        modifier = Modifier.weight(1f).testTag("action_scan_after_auth_btn"),
+                                    )
+                                }
+                            }
+                            if (!isUser && msg.toolsUsed == "action_scan_downloads") {
+                                Spacer(Modifier.height(8.dp))
+                                GhostActionButton(
+                                    label = "SCAN DOWNLOADS NOW",
+                                    onClick = onScanDownloads,
+                                    primary = true,
+                                    modifier = Modifier.fillMaxWidth().testTag("action_scan_downloads_btn"),
+                                )
+                            }
+                            val movePlanCsv = msg.toolsUsed?.takeIf { it.startsWith("plan_move:") }?.removePrefix("plan_move:")
+                            if (!isUser && !movePlanCsv.isNullOrBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                val alreadyHandled = msg.id in actedPlanIds
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GhostActionButton(
+                                        label = if (alreadyHandled) "SUBMITTED" else "APPROVE & MOVE",
+                                        enabled = !alreadyHandled,
+                                        primary = true,
+                                        onClick = {
+                                            actedPlanIds = actedPlanIds + msg.id
+                                            onApproveMovePlan(movePlanCsv)
+                                        },
+                                        modifier = Modifier.weight(1f).testTag("action_approve_move_btn"),
+                                    )
+                                    GhostActionButton(
+                                        label = "REJECT",
+                                        enabled = !alreadyHandled,
+                                        destructive = true,
+                                        onClick = {
+                                            actedPlanIds = actedPlanIds + msg.id
+                                            onRejectMovePlan(movePlanCsv)
+                                        },
+                                        modifier = Modifier.weight(1f).testTag("action_reject_move_btn"),
+                                    )
+                                }
+                            }
+                            val undoCsv = msg.toolsUsed?.takeIf { it.startsWith("receipt_undo:") }?.removePrefix("receipt_undo:")
+                            if (!isUser && !undoCsv.isNullOrBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                val undone = msg.id in actedPlanIds
+                                GhostActionButton(
+                                    label = if (undone) "UNDO REQUESTED" else "UNDO MOVE (SAF)",
+                                    enabled = !undone,
+                                    onClick = {
+                                        actedPlanIds = actedPlanIds + msg.id
+                                        onUndoMoveBatch(undoCsv)
+                                    },
+                                    modifier = Modifier.fillMaxWidth().testTag("action_undo_move_btn"),
+                                )
+                            }
+                            if (msg.pendingOpsCount > 0 && movePlanCsv.isNullOrBlank()) {
                                 Spacer(Modifier.height(8.dp))
                                 GhostActionButton(
                                     label = "REVIEW ${msg.pendingOpsCount} APPROVAL(S) →",
@@ -487,6 +574,62 @@ fun BrainScreen(
             }
         }
 
+        // Live voice / DND / STT status bars
+        if (!ttsMuted && !dndWarning.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SurfacePanel)
+                    .border(1.dp, SignalAmber)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("AUDIO NOTE: $dndWarning", style = MaterialTheme.typography.labelSmall, color = SignalAmber)
+            }
+        }
+        if (ttsSpeaking) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SurfacePanel)
+                    .border(1.dp, SignalCyan)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("SPEAKING...", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
+                GhostChipButton(
+                    label = "STOP SPEAKING",
+                    selected = true,
+                    onClick = onStopSpeaking,
+                )
+            }
+        }
+        if (sttListening) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SurfacePanel)
+                    .border(1.dp, SignalRed)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (sttPartialText.isNotBlank()) "LISTENING: $sttPartialText" else "LISTENING (ON-DEVICE STT)...",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GlyphWhite,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.size(8.dp))
+                GhostChipButton(
+                    label = "STOP MIC",
+                    selected = true,
+                    onClick = onStopListening,
+                )
+            }
+        }
+
         // Command / Chat Input Dock
         Row(
             modifier = Modifier
@@ -500,15 +643,26 @@ fun BrainScreen(
             IconButton(onClick = onToggleTtsMute, modifier = Modifier.testTag("brain_tts_mute")) {
                 Icon(
                     imageVector = if (ttsMuted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
-                    contentDescription = if (ttsMuted) "Unmute Jarvis TTS" else "Mute Jarvis TTS",
+                    contentDescription = if (ttsMuted) "Turn voice ON" else "Turn voice OFF",
                     tint = if (ttsMuted) GlyphDim else SignalCyan,
                 )
             }
-            IconButton(onClick = onPushToTalk, modifier = Modifier.testTag("brain_ptt_button")) {
+            IconButton(
+                onClick = {
+                    if (sttListening) {
+                        onStopListening()
+                    } else if (!micAskedOnce) {
+                        showMicRationale = true
+                    } else {
+                        onPushToTalk()
+                    }
+                },
+                modifier = Modifier.testTag("brain_ptt_button"),
+            ) {
                 Icon(
                     imageVector = Icons.Outlined.Mic,
-                    contentDescription = "Push-to-talk (on-device STT if available)",
-                    tint = GlyphGrey,
+                    contentDescription = if (sttListening) "Stop listening" else "Push-to-talk (on-device STT)",
+                    tint = if (sttListening) SignalRed else GlyphGrey,
                 )
             }
             OutlinedTextField(
@@ -610,6 +764,37 @@ fun BrainScreen(
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { wrongRouteTarget = null }) {
+                    Text("CANCEL", color = GlyphGrey)
+                }
+            },
+        )
+    }
+
+    if (showMicRationale) {
+        AlertDialog(
+            onDismissRequest = { showMicRationale = false },
+            containerColor = SurfacePanel,
+            title = {
+                Text("PUSH-TO-TALK MICROPHONE", style = MaterialTheme.typography.titleSmall, color = GlyphWhite)
+            },
+            text = {
+                Text(
+                    "GHOST//WORKER uses your microphone ONLY while you tap Push-to-Talk. It requests Android's on-device speech recognizer and has zero INTERNET permission — no audio ever leaves your phone. There is no always-listening wake word.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GlyphGrey,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    micAskedOnce = true
+                    showMicRationale = false
+                    onPushToTalk()
+                }) {
+                    Text("CONTINUE", color = SignalCyan)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMicRationale = false }) {
                     Text("CANCEL", color = GlyphGrey)
                 }
             },

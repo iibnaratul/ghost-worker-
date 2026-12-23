@@ -36,12 +36,18 @@ import com.example.data.local.database.SkillProposalEntity
 import com.example.data.local.database.TerminalLogEntity
 import com.example.data.local.database.WorkflowEntity
 import com.example.data.local.database.WorkflowRunEntity
+import com.example.core.jarvis.ActionGrounding
+import com.example.core.jarvis.ActionTaskState
+import com.example.core.jarvis.CapabilityRegistry
 import com.example.core.jarvis.ChatPromptBuilder
 import com.example.core.jarvis.ChatRouteType
 import com.example.core.jarvis.ChatRouter
 import com.example.core.jarvis.GhostReflectionWorker
 import com.example.core.jarvis.JarvisCoordinator
+import com.example.core.jarvis.SpeechTextSanitizer
+import com.example.core.jarvis.TtsVoiceInfo
 import com.example.domain.model.DailyBrief
+import com.example.domain.model.FileCategory
 import com.example.domain.model.HealthSnapshot
 import com.example.domain.model.JarvisSandboxEntry
 import com.example.domain.model.TruthLabel
@@ -120,6 +126,12 @@ class GhostRepository(
     private val _streamingChatMessage = MutableStateFlow<CommandMessageEntity?>(null)
     val streamingChatMessage: StateFlow<CommandMessageEntity?> = _streamingChatMessage.asStateFlow()
 
+    private val _pendingActionTask = MutableStateFlow(ActionTaskState())
+    val pendingActionTask: StateFlow<ActionTaskState> = _pendingActionTask.asStateFlow()
+
+    private val _prefillBenchmarks = MutableStateFlow<Map<String, String>>(emptyMap())
+    val prefillBenchmarks: StateFlow<Map<String, String>> = _prefillBenchmarks.asStateFlow()
+
     val folders: Flow<List<AuthorizedFolderEntity>> = folderDao.observeAll()
     val files: Flow<List<IndexedFileEntity>> = fileDao.observeAll()
     val documents: Flow<List<DocumentIntelligenceEntity>> = documentDao.observeAll()
@@ -153,6 +165,12 @@ class GhostRepository(
         jarvis.ensureSeeded()
         refreshAllFilesAccess()
         val prefs = preferences.prefsFlow.first()
+        jarvis.voice.applyVoiceConfig(
+            voiceEn = prefs.ttsVoiceNameEn,
+            voiceBn = prefs.ttsVoiceNameBn,
+            rate = prefs.ttsRate,
+            pitch = prefs.ttsPitch,
+        )
         llmProvider.updateDiagnosticConfig(
             LlamaDiagnosticConfig(
                 contextLength = prefs.contextLength,
@@ -564,6 +582,8 @@ class GhostRepository(
     suspend fun submitCommand(rawCommand: String) = withContext(Dispatchers.IO) {
         val text = rawCommand.trim()
         if (text.isBlank()) return@withContext
+        // New user input interrupts any active TTS speech immediately
+        jarvis.voice.stopSpeaking()
         commandDao.insert(CommandMessageEntity(role = "USER", body = text))
         _pipelineStage.value = AgentPipelineStage.UNDERSTAND
         try {
@@ -573,9 +593,39 @@ class GhostRepository(
             val dups = scanner.findDuplicateGroups(allFiles)
             val hardware = getHardwareSnapshot()
             val model = llmProvider.state.value
-            val muted = preferences.prefsFlow.first().ttsMuted
+            val prefs = preferences.prefsFlow.first()
+            val muted = prefs.ttsMuted
+            jarvis.voice.applyVoiceConfig(prefs.ttsVoiceNameEn, prefs.ttsVoiceNameBn, prefs.ttsRate, prefs.ttsPitch)
 
-            // Confidence-ordered router: HELP -> MEMORY -> DETERMINISTIC -> CHAT -> CLARIFY
+            // Part A: Multi-turn action grounding ("organise my file" -> "download folder" -> "separate all music")
+            val slotOutcome = ActionGrounding.evaluateTurn(text, _pendingActionTask.value)
+            _pendingActionTask.value = slotOutcome.nextState
+            if (slotOutcome.handled) {
+                if (slotOutcome.followUpPrompt != null) {
+                    commandDao.insert(
+                        CommandMessageEntity(
+                            role = "ACTION_PLAN",
+                            title = "ACTION // CLARIFY PLAN",
+                            body = slotOutcome.followUpPrompt,
+                            toolsUsed = "action_slots",
+                            permissionLevel = PermissionLevel.L0_READ.code,
+                            truthLabel = TruthLabel.VERIFIED.code,
+                            engineLabel = "ACTION GROUNDING",
+                            sourceCitation = "no files touched · waiting for folder/type",
+                        )
+                    )
+                    jarvis.voice.speak(slotOutcome.followUpPrompt, muted, slotOutcome.language)
+                    return@withContext
+                }
+                val folderHint = slotOutcome.executeOrganizeFolder
+                val targetCategory = slotOutcome.executeOrganizeCategory
+                if (folderHint != null && targetCategory != null) {
+                    planOrganizeFolder(folderHint, targetCategory, slotOutcome.language, allFolders, muted)
+                    return@withContext
+                }
+            }
+
+            // Confidence-ordered router: HELP -> CAPABILITY -> MEMORY -> DETERMINISTIC -> CHAT -> CLARIFY
             val decision = ChatRouter.classify(text)
 
             when (decision.type) {
@@ -596,6 +646,26 @@ class GhostRepository(
                     return@withContext
                 }
 
+                ChatRouteType.CAPABILITY -> {
+                    val answer = CapabilityRegistry.matchQuestion(text)
+                    if (answer != null) {
+                        commandDao.insert(
+                            CommandMessageEntity(
+                                role = "CAPABILITY",
+                                title = answer.title,
+                                body = answer.body,
+                                toolsUsed = "capability:${answer.capabilityId}",
+                                permissionLevel = PermissionLevel.L0_READ.code,
+                                truthLabel = TruthLabel.VERIFIED.code,
+                                engineLabel = "CAPABILITY REGISTRY",
+                                sourceCitation = answer.citation,
+                            )
+                        )
+                        jarvis.voice.speak(answer.body, muted, decision.language)
+                        return@withContext
+                    }
+                }
+
                 ChatRouteType.CLARIFY -> {
                     val clarify = decision.clarifyPrompt
                         ?: "Could you clarify what you'd like me to do — search files, run a report, or chat?"
@@ -611,6 +681,7 @@ class GhostRepository(
                             sourceCitation = decision.reason,
                         )
                     )
+                    jarvis.voice.speak(clarify, muted, decision.language)
                     return@withContext
                 }
 
@@ -771,7 +842,7 @@ class GhostRepository(
                         return@withContext
                     }
 
-                    // Build ultra-short ChatML prompt (< ~60 base system tokens; NO tool schema!)
+                    // Build ultra-short ChatML prompt (< ~60 base system tokens; strict relevance-only memory; capped history)
                     val recentHistory = commandDao.getRecent(16).reversed()
                     val memories = database.jarvisMemoryDao().getAll()
                     val built = ChatPromptBuilder.buildChatMlPrompt(
@@ -780,12 +851,15 @@ class GhostRepository(
                         memories = memories,
                         contextLength = model.contextLength,
                         languageHint = decision.language,
+                        voiceOn = !muted,
                     )
-                    val memNote = if (built.memoryUsedKeys.isNotEmpty()) {
+                    val memPart = if (built.memoryUsedKeys.isNotEmpty()) {
                         "memory used: ${built.memoryUsedKeys.joinToString(", ")}"
                     } else {
                         "local conversation (not tool-verified)"
                     }
+                    val trimPart = if (built.contextTrimmed) " · context trimmed" else ""
+                    val memNote = "$memPart$trimPart"
                     val streamHeader = CommandMessageEntity(
                         id = -1L,
                         role = "CHAT",
@@ -801,6 +875,9 @@ class GhostRepository(
                     _pipelineStage.value = AgentPipelineStage.EXECUTE
                     _streamingChatMessage.value = streamHeader
                     val sb = StringBuilder()
+                    var speechTail = ""
+                    var spokenFirstChunk = false
+                    var spokeAnyUnsafeGuard = false
                     val genResult = runCatching {
                         llmProvider.generateStream(
                             prompt = built.prompt,
@@ -812,6 +889,31 @@ class GhostRepository(
                         ).collect { piece ->
                             sb.append(piece)
                             _streamingChatMessage.value = streamHeader.copy(body = sb.toString())
+                            if (!muted && !spokeAnyUnsafeGuard) {
+                                speechTail += piece
+                                val (completed, rest) = SpeechTextSanitizer.popCompletedSentences(speechTail)
+                                speechTail = rest
+                                for (sentence in completed) {
+                                    val chunkGuard = ActionGrounding.guardChatActionClaim(
+                                        replyText = sentence,
+                                        hasToolReceipt = false,
+                                        language = decision.language,
+                                    )
+                                    if (chunkGuard.flagged) {
+                                        spokeAnyUnsafeGuard = true
+                                        jarvis.voice.stopSpeaking()
+                                        break
+                                    }
+                                    jarvis.voice.speakStreamingSentence(
+                                        sentence = sentence,
+                                        muted = false,
+                                        language = decision.language,
+                                        isFirstChunk = !spokenFirstChunk,
+                                        isFinalChunk = false,
+                                    )
+                                    spokenFirstChunk = true
+                                }
+                            }
                         }
                     }.also {
                         _streamingChatMessage.value = null
@@ -820,13 +922,28 @@ class GhostRepository(
                     val after = llmProvider.state.value
                     val replyText = sb.toString().trim()
                     val wasCancelled = after.genPhase == "CANCELLED"
+                    val guardResult = ActionGrounding.guardChatActionClaim(
+                        replyText = replyText,
+                        hasToolReceipt = false,
+                        language = decision.language,
+                    )
                     val finalBody = when {
+                        guardResult.flagged -> guardResult.safeBody
                         replyText.isNotBlank() && wasCancelled -> "$replyText\n[cancelled]"
                         replyText.isNotBlank() -> replyText
                         genResult.isFailure -> "Chat generation stopped: ${genResult.exceptionOrNull()?.message ?: after.statusDetail}"
                         else -> "I didn't generate a reply for that. Try rephrasing or tap LOAD MODEL / RELOAD."
                     }
-                    val finalTruth = if (replyText.isNotBlank()) TruthLabel.INFERENCE else TruthLabel.DONT_KNOW
+                    val finalTruth = when {
+                        guardResult.flagged -> TruthLabel.DONT_KNOW
+                        replyText.isNotBlank() -> TruthLabel.INFERENCE
+                        else -> TruthLabel.DONT_KNOW
+                    }
+                    val finalCitation = if (guardResult.flagged) {
+                        "action-claim guard blocked '${guardResult.matchedPhrase ?: "claim"}' (no tool receipt)$trimPart"
+                    } else {
+                        memNote
+                    }
                     val totalTokens = built.totalEstimatedTokens + after.genTokenCount
                     val ttftTag = if (after.lastTtftMs >= 0L) " · TTFT ${after.lastTtftMs}ms" else ""
                     val tpsTag = if (after.lastTokensPerSec > 0f) " · ${String.format(java.util.Locale.US, "%.1f", after.lastTokensPerSec)} tok/s" else ""
@@ -834,22 +951,39 @@ class GhostRepository(
                         streamHeader.copy(
                             id = 0L,
                             body = finalBody,
+                            toolsUsed = if (guardResult.flagged) "action_claim_blocked" else streamHeader.toolsUsed,
                             truthLabel = finalTruth.code,
                             engineLabel = "LOCAL GGUF · CHAT$ttftTag$tpsTag",
-                            sourceCitation = memNote,
+                            sourceCitation = finalCitation,
                             tokenCount = totalTokens,
                         )
                     )
                     logEvent(
                         AgentPipelineStage.EXECUTE,
-                        if (replyText.isNotBlank()) LogSeverity.INFO else LogSeverity.WARN,
+                        if (guardResult.flagged) LogSeverity.WARN else if (replyText.isNotBlank()) LogSeverity.INFO else LogSeverity.WARN,
                         PermissionLevel.L0_READ,
-                        "CHAT",
-                        "Chat reply (${after.genTokenCount} tok, sys=${built.systemPromptTokens}T, ctx~${built.totalEstimatedTokens}T$ttftTag).",
+                        if (guardResult.flagged) "ACTION_GUARD" else "CHAT",
+                        if (guardResult.flagged) {
+                            "Blocked ungrounded chat action claim ('${guardResult.matchedPhrase}')."
+                        } else {
+                            "Chat reply (${after.genTokenCount} tok, sys=${built.systemPromptTokens}T, ctx~${built.totalEstimatedTokens}T$ttftTag$trimPart)."
+                        },
                         detail = if (built.memoryUsedKeys.isNotEmpty()) "Memory used: ${built.memoryUsedKeys.joinToString(", ")}" else null,
                     )
-                    if (replyText.isNotBlank() && !wasCancelled) {
-                        jarvis.voice.speak(replyText, muted)
+                    if (!muted && !wasCancelled) {
+                        when {
+                            guardResult.flagged -> jarvis.voice.speak(guardResult.safeBody, muted = false, language = decision.language)
+                            speechTail.isNotBlank() && !spokeAnyUnsafeGuard -> {
+                                jarvis.voice.speakStreamingSentence(
+                                    sentence = speechTail.trim(),
+                                    muted = false,
+                                    language = decision.language,
+                                    isFirstChunk = !spokenFirstChunk,
+                                    isFinalChunk = true,
+                                )
+                            }
+                            !spokenFirstChunk && replyText.isNotBlank() -> jarvis.voice.speak(replyText, muted = false, language = decision.language)
+                        }
                     }
                     return@withContext
                 }
@@ -858,6 +992,299 @@ class GhostRepository(
             _streamingChatMessage.value = null
             _pipelineStage.value = AgentPipelineStage.IDLE
         }
+    }
+
+    private suspend fun planOrganizeFolder(
+        folderHint: String,
+        targetCategory: FileCategory,
+        language: String,
+        allFolders: List<AuthorizedFolderEntity>,
+        muted: Boolean,
+    ) {
+        val matchingFolder = allFolders.firstOrNull { f ->
+            f.displayName.contains(folderHint, ignoreCase = true) ||
+                f.treeUri.contains(folderHint, ignoreCase = true)
+        }
+        val subfolderName = when (targetCategory) {
+            FileCategory.AUDIO -> "Music"
+            FileCategory.IMAGE -> "Images"
+            FileCategory.VIDEO -> "Videos"
+            FileCategory.PDF -> "PDFs"
+            FileCategory.DOCUMENT -> "Documents"
+            FileCategory.ARCHIVE -> "Archives"
+            else -> targetCategory.label
+        }
+
+        if (matchingFolder == null) {
+            val body = when (language) {
+                "bn" -> "$folderHint ফোল্ডারটি এখনো SAF অনুমোদিত নয়, তাই আমি কোনো ফাইল দেখতে বা সরাতে পারি না। নিচের AUTHORIZE DOWNLOADS বাটনে ট্যাপ করে ফোল্ডার অনুমোদন করুন, তারপর SCAN NOW দিন।"
+                "banglish" -> "$folderHint folder ekhono SAF-authorized na, tai kono file dekhte ba move korte parchi na. Nicher AUTHORIZE DOWNLOADS button e tap kore folder allow koro, tarpor SCAN NOW dao."
+                else -> "I can't organize $folderHint yet because it isn't SAF-authorized. No files were moved. Tap AUTHORIZE DOWNLOADS below to pick the folder, then run Scan."
+            }
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "ACTION_PLAN",
+                    title = "ACTION // AUTHORIZE $folderHint",
+                    body = body,
+                    toolsUsed = "action_auth_downloads",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.VERIFIED.code,
+                    engineLabel = "ACTION GROUNDING",
+                    sourceCitation = "SAF folder registry (0 matching authorized folders)",
+                )
+            )
+            jarvis.voice.speak(body, muted, language)
+            return
+        }
+
+        val folderFiles = fileDao.getByFolder(matchingFolder.id)
+        if (folderFiles.isEmpty()) {
+            val body = when (language) {
+                "bn" -> "${matchingFolder.displayName} ফোল্ডারটি অনুমোদিত, তবে এখনো স্ক্যান করা হয়নি (0 ফাইল ইনডেক্সড)। নিচের SCAN NOW বাটনে ট্যাপ করুন — এরপর আসল ফাইল সংখ্যা দেখে প্ল্যান বানাব।"
+                "banglish" -> "${matchingFolder.displayName} folder authorized ache, kintu ekhono scan hoyni (0 file indexed). Nicher SCAN NOW button e tap koro — real count dekhe plan banabo."
+                else -> "${matchingFolder.displayName} is authorized, but no files are indexed yet (0 scanned). Tap SCAN NOW below so I can verify real file counts before planning."
+            }
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "ACTION_PLAN",
+                    title = "ACTION // SCAN ${matchingFolder.displayName.uppercase(java.util.Locale.US)}",
+                    body = body,
+                    toolsUsed = "action_scan_downloads",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.VERIFIED.code,
+                    engineLabel = "ACTION GROUNDING",
+                    sourceCitation = "folder=${matchingFolder.displayName} · indexed=0",
+                )
+            )
+            jarvis.voice.speak(body, muted, language)
+            return
+        }
+
+        val countsByCategory = folderFiles.groupingBy { it.category }.eachCount()
+        val breakdownText = countsByCategory.entries
+            .sortedByDescending { it.value }
+            .joinToString(" · ") { "${it.key}: ${it.value}" }
+
+        // Match music/target files that aren't already inside the destination subfolder
+        val targetFiles = folderFiles.filter { f ->
+            val catMatches = when (targetCategory) {
+                FileCategory.AUDIO -> f.category == FileCategory.AUDIO.name ||
+                    f.extension.lowercase(java.util.Locale.US) in setOf("mp3", "m4a", "flac", "wav", "ogg", "aac", "opus")
+                else -> f.category == targetCategory.name
+            }
+            val alreadyInSub = f.relativePath.contains("/$subfolderName/", ignoreCase = true) ||
+                f.relativePath.startsWith("$subfolderName/", ignoreCase = true)
+            catMatches && !alreadyInSub
+        }
+
+        if (targetFiles.isEmpty()) {
+            val body = when (language) {
+                "bn" -> "${matchingFolder.displayName} ফোল্ডার যাচাই করা হলো (মোট ${folderFiles.size} ফাইল: $breakdownText)। কোনো ${targetCategory.label.lowercase(java.util.Locale.US)} ফাইল সরানোর মতো পাওয়া যায়নি (0 ফাইল মুভ হয়েছে)।"
+                "banglish" -> "${matchingFolder.displayName} verify kora holo (total ${folderFiles.size} files: $breakdownText). Soranor moto kono ${targetCategory.label.lowercase(java.util.Locale.US)} file pai ni (0 files moved)."
+                else -> "Verified ${matchingFolder.displayName} (${folderFiles.size} indexed: $breakdownText). Found 0 ${targetCategory.label.lowercase(java.util.Locale.US)} files outside $subfolderName/ — nothing moved."
+            }
+            commandDao.insert(
+                CommandMessageEntity(
+                    role = "RECEIPT",
+                    title = "VERIFIED // 0 ${targetCategory.label.uppercase(java.util.Locale.US)} FILES",
+                    body = body,
+                    toolsUsed = "receipt_noop",
+                    permissionLevel = PermissionLevel.L0_READ.code,
+                    truthLabel = TruthLabel.VERIFIED.code,
+                    engineLabel = "ACTION GROUNDING",
+                    sourceCitation = "Room index · ${matchingFolder.displayName} (${folderFiles.size} files)",
+                )
+            )
+            jarvis.voice.speak(body, muted, language)
+            return
+        }
+
+        val totalBytes = targetFiles.sumOf { it.sizeBytes }
+        val previewLines = targetFiles.take(12).joinToString("\n") {
+            "• ${it.name} (${Formatters.bytes(it.sizeBytes)})"
+        }
+        val extraLine = if (targetFiles.size > 12) "\n…and ${targetFiles.size - 12} more file(s)" else ""
+
+        val opIds = mutableListOf<Long>()
+        for (file in targetFiles) {
+            val opId = operationDao.insert(
+                PendingOperationEntity(
+                    operationType = OperationType.MOVE.name,
+                    permissionLevel = PermissionLevel.L3_EXEC.code,
+                    title = "Move ${file.name} → $subfolderName/",
+                    rationale = "User requested separating ${targetCategory.label.lowercase(java.util.Locale.US)} files in ${matchingFolder.displayName}. Collision-safe (skip/rename, never overwrite).",
+                    targetFileId = file.id,
+                    targetUri = file.documentUri,
+                    targetName = file.name,
+                    secondaryTargetUri = matchingFolder.treeUri,
+                    proposedValue = subfolderName,
+                    expectedSizeBytes = file.sizeBytes,
+                    expectedModifiedAt = file.lastModified,
+                    canRollback = true,
+                    status = OperationStatus.PENDING.name,
+                )
+            )
+            opIds.add(opId)
+        }
+
+        val body = buildString {
+            append("Plan ready — approval required (0 files moved yet).\n")
+            append("Folder: ${matchingFolder.displayName} (${folderFiles.size} indexed: $breakdownText)\n")
+            append("Action: Move ${targetFiles.size} ${targetCategory.label.lowercase(java.util.Locale.US)} file(s) (${Formatters.bytes(totalBytes)}) → $subfolderName/\n")
+            append("Safety: Skip/rename on name collision (never overwrite). Undo uses SAF moveDocument where your provider supports it.\n\n")
+            append(previewLines)
+            append(extraLine)
+        }
+        commandDao.insert(
+            CommandMessageEntity(
+                role = "ACTION_PLAN",
+                title = "PLAN READY // MOVE ${targetFiles.size} → $subfolderName/",
+                body = body,
+                toolsUsed = "plan_move:${opIds.joinToString(",")}",
+                permissionLevel = PermissionLevel.L3_EXEC.code,
+                pendingOpsCount = opIds.size,
+                truthLabel = TruthLabel.VERIFIED.code,
+                engineLabel = "ACTION GROUNDING · L3",
+                sourceCitation = "folder=${matchingFolder.displayName} · ${targetFiles.size} verified file(s)",
+            )
+        )
+        logEvent(
+            AgentPipelineStage.PLAN,
+            LogSeverity.INFO,
+            PermissionLevel.L3_EXEC,
+            "ACTION_PLAN",
+            "Queued ${opIds.size} SAF MOVE op(s) for ${matchingFolder.displayName} → $subfolderName/.",
+        )
+        val spoken = when (language) {
+            "bn" -> "প্ল্যান তৈরি: ${targetFiles.size}টি ফাইল $subfolderName ফোল্ডারে সরাতে আপনার অনুমোদন দরকার। এখনো কিছুই সরানো হয়নি।"
+            "banglish" -> "Plan ready: ${targetFiles.size} ta file $subfolderName folder e move korte tomar approval lagbe. Ekhono kichu move hoyni."
+            else -> "Plan ready. Found ${targetFiles.size} ${targetCategory.label.lowercase(java.util.Locale.US)} files to move into $subfolderName. Nothing has moved yet — approve to execute."
+        }
+        jarvis.voice.speak(spoken, muted, language)
+    }
+
+    suspend fun executeMovePlanBatch(opIdsCsv: String): String = withContext(Dispatchers.IO) {
+        val ids = opIdsCsv.split(',').mapNotNull { it.trim().toLongOrNull() }
+        if (ids.isEmpty()) return@withContext "No pending move IDs found."
+        val prefs = preferences.prefsFlow.first()
+        var moved = 0
+        var failed = 0
+        val executedIds = mutableListOf<Long>()
+        val undoableIds = mutableListOf<Long>()
+        val failureNotes = mutableListOf<String>()
+        var destLabel = "Music"
+        var folderId: Long? = null
+
+        val beforeCount = fileDao.getAll().size
+        for (id in ids) {
+            val op = operationDao.findById(id) ?: continue
+            if (op.status != OperationStatus.PENDING.name) continue
+            destLabel = op.proposedValue ?: destLabel
+            if (folderId == null && op.targetFileId != null) {
+                folderId = fileDao.getAll().firstOrNull { it.id == op.targetFileId }?.folderId
+            }
+            val outcome = approveAndExecute(op, extraL4Confirmed = true)
+            if (outcome.success) {
+                moved++
+                executedIds.add(op.id)
+                if (outcome.canRollback) undoableIds.add(op.id)
+            } else {
+                failed++
+                failureNotes.add("${op.targetName ?: "file"}: ${outcome.message}")
+            }
+        }
+        // Re-index affected folder so counts reflect reality
+        if (folderId != null && moved > 0) {
+            val folder = folderDao.getAll().firstOrNull { it.id == folderId }
+            if (folder != null) {
+                runCatching { scanFolderInternal(folder, "POST_MOVE_VERIFY") }
+            }
+        }
+        val afterCount = fileDao.getAll().size
+        val summary = buildString {
+            append("RECEIPT — $moved moved, $failed failed/skipped (before=$beforeCount, after=$afterCount indexed).\n")
+            append("Destination: $destLabel/\n")
+            if (undoableIds.isNotEmpty()) {
+                append("Undo available for ${undoableIds.size} file(s) via SAF moveDocument.")
+            } else if (moved > 0) {
+                append("Note: Provider did not return reversible move metadata, so auto-undo is unavailable.")
+            }
+            if (failureNotes.isNotEmpty()) {
+                append("\nDetails:\n")
+                append(failureNotes.take(5).joinToString("\n") { "• $it" })
+            }
+        }
+        val toolTag = if (undoableIds.isNotEmpty()) "receipt_undo:${undoableIds.joinToString(",")}" else "receipt_done"
+        commandDao.insert(
+            CommandMessageEntity(
+                role = "RECEIPT",
+                title = "RECEIPT // $moved MOVED · $failed SKIPPED",
+                body = summary,
+                toolsUsed = toolTag,
+                permissionLevel = PermissionLevel.L3_EXEC.code,
+                truthLabel = TruthLabel.VERIFIED.code,
+                engineLabel = "SAF EXECUTOR",
+                sourceCitation = "before=$beforeCount · after=$afterCount · ops=${executedIds.size}",
+            )
+        )
+        val spoken = if (failed == 0) {
+            "Done. Moved $moved files to $destLabel folder."
+        } else {
+            "Moved $moved files to $destLabel folder, and skipped $failed. Details are on screen."
+        }
+        jarvis.voice.speak(spoken, prefs.ttsMuted, "en")
+        summary
+    }
+
+    suspend fun rejectMovePlanBatch(opIdsCsv: String) = withContext(Dispatchers.IO) {
+        val ids = opIdsCsv.split(',').mapNotNull { it.trim().toLongOrNull() }
+        var rejected = 0
+        for (id in ids) {
+            val op = operationDao.findById(id) ?: continue
+            if (op.status == OperationStatus.PENDING.name) {
+                rejectOperation(op)
+                rejected++
+            }
+        }
+        commandDao.insert(
+            CommandMessageEntity(
+                role = "RECEIPT",
+                title = "CANCELLED // 0 FILES MOVED",
+                body = "Cancelled plan ($rejected pending operation(s) rejected). Zero files were moved or modified.",
+                toolsUsed = "receipt_rejected",
+                permissionLevel = PermissionLevel.L0_READ.code,
+                truthLabel = TruthLabel.VERIFIED.code,
+                engineLabel = "GUARDIAN",
+                sourceCitation = "owner rejected approval card",
+            )
+        )
+    }
+
+    suspend fun undoMoveBatch(opIdsCsv: String): String = withContext(Dispatchers.IO) {
+        val ids = opIdsCsv.split(',').mapNotNull { it.trim().toLongOrNull() }
+        var restored = 0
+        var failed = 0
+        for (id in ids) {
+            val op = operationDao.findById(id) ?: continue
+            if (op.canRollback) {
+                val res = rollbackOperation(op)
+                if (res.success) restored++ else failed++
+            }
+        }
+        val msg = "Undo receipt: $restored file(s) moved back, $failed failed."
+        commandDao.insert(
+            CommandMessageEntity(
+                role = "RECEIPT",
+                title = "UNDO RECEIPT // $restored RESTORED",
+                body = msg,
+                toolsUsed = "receipt_undone",
+                permissionLevel = PermissionLevel.L3_EXEC.code,
+                truthLabel = TruthLabel.VERIFIED.code,
+                engineLabel = "SAF ROLLBACK",
+                sourceCitation = "rollbackMoveDocument",
+            )
+        )
+        msg
     }
 
     suspend fun reportWrongRoute(
@@ -973,6 +1400,17 @@ class GhostRepository(
                         mimeType = "text/markdown",
                     )
                 }
+                OperationType.MOVE -> {
+                    if (isNativeTarget) {
+                        ExecutionOutcome(false, "Native move outside SAF not enabled in this plan.")
+                    } else {
+                        scanner.moveDocumentIntoSubfolder(
+                            treeUriString = op.secondaryTargetUri.orEmpty(),
+                            docUriString = targetUri.orEmpty(),
+                            subfolderName = op.proposedValue.orEmpty().ifBlank { "Music" },
+                        )
+                    }
+                }
                 OperationType.DELETE -> {
                     val res = if (isNativeTarget) {
                         fullScanner.deleteNativeFile(targetUri.orEmpty())
@@ -1051,6 +1489,7 @@ class GhostRepository(
                     scanner.deleteDocument(op.rollbackToken)
                 }
             }
+            OperationType.MOVE -> scanner.rollbackMoveDocument(op.rollbackToken)
             else -> ExecutionOutcome(false, "Rollback unavailable for ${op.operationType}.")
         }
         if (outcome.success) {
@@ -1536,6 +1975,33 @@ class GhostRepository(
     suspend fun setTtsMuted(muted: Boolean) {
         preferences.setTtsMuted(muted)
         if (muted) jarvis.voice.stopSpeaking()
+    }
+
+    suspend fun updateVoicePrefs(
+        voiceEn: String? = null,
+        voiceBn: String? = null,
+        rate: Float? = null,
+        pitch: Float? = null,
+        sttLocale: String? = null,
+    ) {
+        preferences.setVoicePrefs(voiceEn, voiceBn, rate, pitch, sttLocale)
+        val updated = preferences.prefsFlow.first()
+        jarvis.voice.applyVoiceConfig(updated.ttsVoiceNameEn, updated.ttsVoiceNameBn, updated.ttsRate, updated.ttsPitch)
+    }
+
+    fun auditionVoice(voiceName: String, sampleLang: String): String? =
+        jarvis.voice.auditionVoice(voiceName, sampleLang)
+
+    fun openSystemTtsSettings(): Boolean = jarvis.voice.openSystemTtsSettings()
+
+    fun stopSpeaking() = jarvis.voice.stopSpeaking()
+
+    fun stopListening() = jarvis.voice.stopListening()
+
+    fun recordPrefillBenchmark(label: String, ttftMs: Long, tokPerSec: Float) {
+        if (ttftMs < 0L) return
+        val summary = "TTFT ${ttftMs}ms · ${String.format(java.util.Locale.US, "%.1f", tokPerSec)} tok/s"
+        _prefillBenchmarks.value = _prefillBenchmarks.value + (label to summary)
     }
 
     suspend fun skipCuriosityQuestion(key: String) = preferences.markCuriositySkipped(key)

@@ -136,6 +136,12 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     val sandboxEntries by viewModel.sandboxEntries.collectAsStateWithLifecycle()
     val sandboxCwd by viewModel.sandboxCwd.collectAsStateWithLifecycle()
     val curiosityQuestion by viewModel.curiosityQuestion.collectAsStateWithLifecycle()
+    val ttsSpeaking by viewModel.ttsSpeaking.collectAsStateWithLifecycle()
+    val sttListening by viewModel.sttListening.collectAsStateWithLifecycle()
+    val sttPartialText by viewModel.sttPartialText.collectAsStateWithLifecycle()
+    val availableVoices by viewModel.availableVoices.collectAsStateWithLifecycle()
+    val dndWarning by viewModel.dndWarning.collectAsStateWithLifecycle()
+    val prefillBenchmarks by viewModel.prefillBenchmarks.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -218,6 +224,7 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
             smokeTestLabel = smokeLabel,
             smokeTestOutput = smokeOutput,
             smokeTestRunning = smokeRunning,
+            prefillBenchmarks = prefillBenchmarks,
             onPickModel = { modelPicker.launch(arrayOf("*/*")) },
             onCopyInternal = { viewModel.copyModelToInternal() },
             onLoadModel = { viewModel.loadModel() },
@@ -464,8 +471,19 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onSaveCuriosity = { q, ans -> viewModel.saveCuriosityAnswer(q, ans) },
                                     onSkipCuriosity = { viewModel.skipCuriosityQuestion(it) },
                                     ttsMuted = userPrefs.ttsMuted,
+                                    ttsSpeaking = ttsSpeaking,
+                                    sttListening = sttListening,
+                                    sttPartialText = sttPartialText,
+                                    dndWarning = dndWarning,
                                     onToggleTtsMute = { viewModel.toggleTtsMute() },
+                                    onStopSpeaking = { viewModel.stopSpeaking() },
+                                    onStopListening = { viewModel.stopListening() },
                                     onPushToTalk = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                    onAuthorizeDownloads = { folderPicker.launch(null) },
+                                    onScanDownloads = { viewModel.scanAllFolders() },
+                                    onApproveMovePlan = { viewModel.approveMovePlanBatch(it) },
+                                    onRejectMovePlan = { viewModel.rejectMovePlanBatch(it) },
+                                    onUndoMoveBatch = { viewModel.undoMoveBatch(it) },
                                 )
 
                                 GhostTab.WORKFLOWS -> WorkflowsScreen(
@@ -516,6 +534,14 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onUnloadModel = { viewModel.unloadModel() },
                                     onExportBackup = { exportBackupPicker.launch("ghostworker_backup.json") },
                                     onImportBackup = { importBackupPicker.launch(arrayOf("application/json", "*/*")) },
+                                    voiceStatus = viewModel.getVoiceStatus(),
+                                    availableVoices = availableVoices,
+                                    ttsSpeaking = ttsSpeaking,
+                                    onToggleTtsMute = { viewModel.toggleTtsMute() },
+                                    onStopSpeaking = { viewModel.stopSpeaking() },
+                                    onUpdateVoicePrefs = { en, bn, rate, pitch, loc -> viewModel.updateVoicePrefs(en, bn, rate, pitch, loc) },
+                                    onAuditionVoice = { name, lang -> viewModel.auditionVoice(name, lang) },
+                                    onOpenSystemTtsSettings = { viewModel.openSystemTtsSettings() },
                                 )
                             }
                         }

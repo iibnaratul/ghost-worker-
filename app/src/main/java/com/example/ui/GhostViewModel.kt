@@ -20,6 +20,7 @@ import com.example.data.local.database.WorkflowRunEntity
 import com.example.data.local.preferences.GhostUserPrefs
 import com.example.data.repository.GhostRepository
 import com.example.core.jarvis.CuriosityEngine
+import com.example.core.jarvis.TtsVoiceInfo
 import com.example.data.local.database.JarvisMemoryEntity
 import com.example.data.local.database.ReminderEntity
 import com.example.data.local.database.SelfReportEntity
@@ -90,6 +91,14 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
 
     private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toast: SharedFlow<String> = _toast.asSharedFlow()
+
+    val ttsSpeaking: StateFlow<Boolean> = repo.jarvis.voice.ttsSpeaking
+    val sttListening: StateFlow<Boolean> = repo.jarvis.voice.sttListening
+    val sttPartialText: StateFlow<String> = repo.jarvis.voice.sttPartialText
+    val availableVoices: StateFlow<List<TtsVoiceInfo>> = repo.jarvis.voice.availableVoices
+    val dndWarning: StateFlow<String?> = repo.jarvis.voice.dndWarning
+    val ttsBanglaAvailable: StateFlow<Boolean> = repo.jarvis.voice.ttsBanglaAvailable
+    val prefillBenchmarks: StateFlow<Map<String, String>> = repo.prefillBenchmarks
 
     val folders: StateFlow<List<AuthorizedFolderEntity>> =
         repo.folders.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -613,6 +622,14 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
                     } else {
                         "$label returned 0 tokens."
                     }
+                    if (runtimeAfter.lastTtftMs >= 0L) {
+                        val cfg = runtimeAfter.diagConfig
+                        repo.recordPrefillBenchmark(
+                            label = "$label · b/ub=${cfg.batchSize}/${cfg.ubatchSize}",
+                            ttftMs = runtimeAfter.lastTtftMs,
+                            tokPerSec = tps,
+                        )
+                    }
                     emitToast(summary)
                 }
             } catch (t: Throwable) {
@@ -814,12 +831,73 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
         viewModelScope.launch {
             val next = !userPrefs.value.ttsMuted
             repo.setTtsMuted(next)
-            emitToast(if (next) "Jarvis TTS muted." else "Jarvis TTS unmuted.")
+            emitToast(if (next) "Jarvis voice OFF." else "Jarvis voice ON.")
+        }
+    }
+
+    fun stopSpeaking() {
+        repo.stopSpeaking()
+        emitToast("Stopped speaking.")
+    }
+
+    fun stopListening() {
+        repo.stopListening()
+    }
+
+    fun updateVoicePrefs(
+        voiceEn: String? = null,
+        voiceBn: String? = null,
+        rate: Float? = null,
+        pitch: Float? = null,
+        sttLocale: String? = null,
+    ) {
+        viewModelScope.launch {
+            repo.updateVoicePrefs(voiceEn, voiceBn, rate, pitch, sttLocale)
+        }
+    }
+
+    fun auditionVoice(voiceName: String, sampleLang: String) {
+        val warning = repo.auditionVoice(voiceName, sampleLang)
+        if (!warning.isNullOrBlank()) {
+            emitToast(warning)
+        }
+    }
+
+    fun openSystemTtsSettings() {
+        val ok = repo.openSystemTtsSettings()
+        if (!ok) emitToast("Could not open Android TTS Settings on this device.")
+    }
+
+    fun approveMovePlanBatch(opIdsCsv: String) {
+        viewModelScope.launch {
+            val msg = repo.executeMovePlanBatch(opIdsCsv)
+            emitToast(msg.lineSequence().firstOrNull() ?: "Move receipt recorded.")
+        }
+    }
+
+    fun rejectMovePlanBatch(opIdsCsv: String) {
+        viewModelScope.launch {
+            repo.rejectMovePlanBatch(opIdsCsv)
+            emitToast("Cancelled — 0 files moved.")
+        }
+    }
+
+    fun undoMoveBatch(opIdsCsv: String) {
+        viewModelScope.launch {
+            val msg = repo.undoMoveBatch(opIdsCsv)
+            emitToast(msg)
         }
     }
 
     fun triggerPushToTalk() {
+        if (repo.jarvis.voice.sttListening.value) {
+            repo.stopListening()
+            return
+        }
+        val localeMode = userPrefs.value.sttLocaleMode
         repo.jarvis.voice.startPushToTalk(
+            localeMode = localeMode,
+            onPartial = { /* exposed via sttPartialText flow */ },
             onResult = { spoken ->
                 emitToast("Heard: $spoken")
                 submitCommand(spoken)

@@ -278,6 +278,110 @@ class SafFileScanner(private val context: Context) {
             }
         }
 
+    /**
+     * Moves a SAF document into [subfolderName] under [treeUriString] using DocumentsContract.moveDocument.
+     * Never silently overwrites: resolves name collisions by appending a numeric suffix when needed.
+     * Records "originalParentUri|destParentUri" as rollbackToken when reversible.
+     */
+    suspend fun moveDocumentIntoSubfolder(
+        treeUriString: String,
+        docUriString: String,
+        subfolderName: String,
+    ): ExecutionOutcome = withContext(Dispatchers.IO) {
+        try {
+            val treeUri = Uri.parse(treeUriString)
+            val root = DocumentFile.fromTreeUri(context, treeUri)
+                ?: return@withContext ExecutionOutcome(false, "Cannot access authorized SAF folder tree.")
+            val safeFolder = Formatters.sanitizeFileName(subfolderName).ifBlank { "Music" }
+            val destDir = root.findFile(safeFolder)?.takeIf { it.isDirectory }
+                ?: root.createDirectory(safeFolder)
+                ?: return@withContext ExecutionOutcome(false, "Provider refused creating '$safeFolder/' folder.")
+
+            val srcDocUri = Uri.parse(docUriString)
+            val srcDoc = DocumentFile.fromSingleUri(context, srcDocUri)
+                ?: return@withContext ExecutionOutcome(false, "Source file handle unavailable.")
+            if (!srcDoc.exists()) {
+                return@withContext ExecutionOutcome(false, "Source file no longer exists.")
+            }
+            val fileName = srcDoc.name ?: "file"
+
+            // Skip if file already lives inside destination folder
+            if (destDir.findFile(fileName)?.uri?.toString() == docUriString) {
+                return@withContext ExecutionOutcome(true, "'$fileName' is already inside $safeFolder/.", canRollback = false)
+            }
+
+            // Collision protection: never overwrite silently
+            val existingSameName = destDir.findFile(fileName)
+            var renamedNote = ""
+            if (existingSameName != null) {
+                val base = fileName.substringBeforeLast('.', fileName)
+                val ext = fileName.substringAfterLast('.', "")
+                val suffix = System.currentTimeMillis() % 10_000
+                val uniqueName = if (ext.isNotBlank() && ext != fileName) "${base}_$suffix.$ext" else "${base}_$suffix"
+                if (!srcDoc.renameTo(uniqueName)) {
+                    return@withContext ExecutionOutcome(
+                        false,
+                        "Skipped '$fileName': name collision in $safeFolder/ and provider refused rename (no overwrite)."
+                    )
+                }
+                renamedNote = " (renamed to $uniqueName to avoid overwrite)"
+            }
+
+            val rootDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+            val sourceParentUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            val movedUri = android.provider.DocumentsContract.moveDocument(
+                context.contentResolver,
+                srcDoc.uri,
+                sourceParentUri,
+                destDir.uri,
+            )
+            if (movedUri != null) {
+                val rollback = "${movedUri}|${destDir.uri}|$sourceParentUri"
+                ExecutionOutcome(
+                    success = true,
+                    message = "Moved '$fileName' → $safeFolder/$renamedNote",
+                    rollbackToken = rollback,
+                    canRollback = true,
+                )
+            } else {
+                ExecutionOutcome(
+                    success = false,
+                    message = "Provider refused SAF move for '$fileName'. No file was deleted or overwritten.",
+                    canRollback = false,
+                )
+            }
+        } catch (e: UnsupportedOperationException) {
+            ExecutionOutcome(false, "This Android document provider does not support SAF moveDocument.")
+        } catch (e: Exception) {
+            ExecutionOutcome(false, "Move failed: ${e.message ?: "SAF error"}")
+        }
+    }
+
+    suspend fun rollbackMoveDocument(rollbackToken: String): ExecutionOutcome = withContext(Dispatchers.IO) {
+        try {
+            val parts = rollbackToken.split('|')
+            if (parts.size != 3) {
+                return@withContext ExecutionOutcome(false, "Invalid move rollback metadata.")
+            }
+            val movedUri = Uri.parse(parts[0])
+            val currentParentUri = Uri.parse(parts[1])
+            val originalParentUri = Uri.parse(parts[2])
+            val restored = android.provider.DocumentsContract.moveDocument(
+                context.contentResolver,
+                movedUri,
+                currentParentUri,
+                originalParentUri,
+            )
+            if (restored != null) {
+                ExecutionOutcome(true, "Moved file back to original folder.", canRollback = false)
+            } else {
+                ExecutionOutcome(false, "Document provider refused moving file back.")
+            }
+        } catch (e: Exception) {
+            ExecutionOutcome(false, "Undo move failed: ${e.message ?: "SAF error"}")
+        }
+    }
+
     suspend fun writeTextArtifact(
         treeUriString: String,
         fileName: String,

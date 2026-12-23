@@ -68,6 +68,7 @@ fun ModelSetupScreen(
     smokeTestLabel: String = "",
     smokeTestOutput: String = "",
     smokeTestRunning: Boolean = false,
+    prefillBenchmarks: Map<String, String> = emptyMap(),
     onPickModel: () -> Unit,
     onCopyInternal: () -> Unit,
     onLoadModel: () -> Unit,
@@ -390,6 +391,17 @@ fun ModelSetupScreen(
                                 onClick = onRunWatchdogTest,
                                 modifier = Modifier.fillMaxWidth().testTag("model_setup_watchdog_run"),
                             )
+                            if (prefillBenchmarks.isNotEmpty()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "PREFILL A/B COMPARE (16/16 default vs 64/64 test)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SignalCyan,
+                                )
+                                prefillBenchmarks.entries.forEach { (cfgLabel, stats) ->
+                                    Text("• $cfgLabel → $stats", style = MaterialTheme.typography.labelSmall, color = GlyphGrey)
+                                }
+                            }
                         }
                     }
                 }

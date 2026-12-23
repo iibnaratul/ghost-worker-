@@ -8,6 +8,7 @@ enum class ChatRouteType(val label: String) {
     CHAT("CHAT"),
     CLARIFY("CLARIFY"),
     HELP("HELP"),
+    CAPABILITY("CAPABILITY"),
 }
 
 data class ChatRouteDecision(
@@ -126,6 +127,16 @@ object ChatRouter {
                 type = ChatRouteType.HELP,
                 language = lang,
                 reason = "explicit_help",
+            )
+        }
+
+        // 1b. Self-awareness / capability registry (deterministic, never hallucinated by LLM)
+        val capability = CapabilityRegistry.matchQuestion(text)
+        if (capability != null) {
+            return ChatRouteDecision(
+                type = ChatRouteType.CAPABILITY,
+                language = lang,
+                reason = "capability:${capability.capabilityId}",
             )
         }
 

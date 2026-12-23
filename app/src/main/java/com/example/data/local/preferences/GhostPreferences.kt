@@ -28,6 +28,12 @@ data class GhostUserPrefs(
     val notificationsEnabled: Boolean = true,
     val reflectionEnabled: Boolean = false,
     val ttsMuted: Boolean = true,
+    val ttsVoiceNameEn: String = "",
+    val ttsVoiceNameBn: String = "",
+    val ttsRate: Float = 0.95f,
+    val ttsPitch: Float = 1.0f,
+    val sttLocaleMode: String = "auto", // auto, en-US, bn-BD
+    val experimentalWakeWord: Boolean = false,
     val lastBackupAt: Long? = null,
     val skippedCuriosityCsv: String = "",
 )
@@ -49,6 +55,12 @@ class GhostPreferences(private val context: Context) {
         val NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
         val REFLECTION_ENABLED = booleanPreferencesKey("reflection_enabled")
         val TTS_MUTED = booleanPreferencesKey("tts_muted")
+        val TTS_VOICE_EN = stringPreferencesKey("tts_voice_en")
+        val TTS_VOICE_BN = stringPreferencesKey("tts_voice_bn")
+        val TTS_RATE = androidx.datastore.preferences.core.floatPreferencesKey("tts_rate")
+        val TTS_PITCH = androidx.datastore.preferences.core.floatPreferencesKey("tts_pitch")
+        val STT_LOCALE = stringPreferencesKey("stt_locale_mode")
+        val EXP_WAKE_WORD = booleanPreferencesKey("exp_wake_word")
         val LAST_BACKUP_AT = longPreferencesKey("last_backup_at")
         val SKIPPED_CURIOSITY_CSV = stringPreferencesKey("skipped_curiosity_csv")
     }
@@ -70,6 +82,12 @@ class GhostPreferences(private val context: Context) {
             notificationsEnabled = p[Keys.NOTIFICATIONS] ?: true,
             reflectionEnabled = p[Keys.REFLECTION_ENABLED] ?: false,
             ttsMuted = p[Keys.TTS_MUTED] ?: true,
+            ttsVoiceNameEn = p[Keys.TTS_VOICE_EN] ?: "",
+            ttsVoiceNameBn = p[Keys.TTS_VOICE_BN] ?: "",
+            ttsRate = p[Keys.TTS_RATE] ?: 0.95f,
+            ttsPitch = p[Keys.TTS_PITCH] ?: 1.0f,
+            sttLocaleMode = p[Keys.STT_LOCALE] ?: "auto",
+            experimentalWakeWord = p[Keys.EXP_WAKE_WORD] ?: false,
             lastBackupAt = p[Keys.LAST_BACKUP_AT],
             skippedCuriosityCsv = p[Keys.SKIPPED_CURIOSITY_CSV] ?: "",
         )
@@ -134,6 +152,22 @@ class GhostPreferences(private val context: Context) {
 
     suspend fun setTtsMuted(muted: Boolean) {
         context.ghostDataStore.edit { it[Keys.TTS_MUTED] = muted }
+    }
+
+    suspend fun setVoicePrefs(
+        voiceEn: String? = null,
+        voiceBn: String? = null,
+        rate: Float? = null,
+        pitch: Float? = null,
+        sttLocale: String? = null,
+    ) {
+        context.ghostDataStore.edit { p ->
+            voiceEn?.let { p[Keys.TTS_VOICE_EN] = it }
+            voiceBn?.let { p[Keys.TTS_VOICE_BN] = it }
+            rate?.let { p[Keys.TTS_RATE] = it.coerceIn(0.65f, 1.45f) }
+            pitch?.let { p[Keys.TTS_PITCH] = it.coerceIn(0.75f, 1.35f) }
+            sttLocale?.let { p[Keys.STT_LOCALE] = it }
+        }
     }
 
     suspend fun setLastBackupAt(timestamp: Long) {

@@ -175,6 +175,9 @@ data class VoiceCapabilityStatus(
     val ttsLabel: String,
     val wakeWordSupported: Boolean = false,
     val wakeWordNote: String = "Experimental wake word is OFF (not bundled; continuous listening drains battery).",
+    val dndNote: String = "",
+    val sttLabelShort: String = "",
+    val banglaVoiceNotice: String = "",
 )
 
 data class HealthSnapshot(
