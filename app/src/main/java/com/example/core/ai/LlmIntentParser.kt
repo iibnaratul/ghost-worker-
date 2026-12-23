@@ -24,13 +24,27 @@ object LlmIntentParser {
         "organize_workspace",
         "search_index",
         "system_status",
+        // Jarvis Phase 1+ tools
+        "device_status",
+        "storage_report",
+        "duplicate_report",
+        "search_files",
+        "summarize_document",
+        "recall_memory",
+        "create_note",
+        "torch",
+        "open_app",
+        "set_alarm",
+        "set_reminder",
+        "propose_workflow",
+        "health_check",
     )
 
     fun buildIntentPrompt(userCommand: String): String = buildString {
         appendLine("You are an intent router. Output ONLY a single compact JSON object with no explanation.")
-        appendLine("Allowed tools: find_duplicates, largest_report, summarize_pdfs, project_scaffold, organize_workspace, search_index, system_status.")
+        appendLine("Allowed tools: ${allowedTools.joinToString(", ")}.")
         appendLine("Schema: {\"tool\":\"<allowed_tool>\",\"query\":\"<optional keyword>\",\"project\":\"<optional project name>\"}")
-        appendLine("Never output shell commands, file paths, or code.")
+        appendLine("If unsure, output {\"tool\":\"unknown\"}. Never output shell commands, file paths, or code.")
         appendLine("User request: ${userCommand.replace("\n", " ").take(400)}")
         append("JSON:")
     }
@@ -42,13 +56,20 @@ object LlmIntentParser {
         val query = sanitizeParam(extractJsonStringField(jsonSlice, "query").orEmpty())
         val project = sanitizeParam(extractJsonStringField(jsonSlice, "project").orEmpty())
         val canonical = when (tool) {
-            "find_duplicates" -> if (query.contains("image", true)) "Find all duplicate images." else "Find duplicate files."
-            "largest_report" -> "Create a report of my largest files."
-            "summarize_pdfs" -> "Summarize every PDF in my Documents folder."
-            "project_scaffold" -> "Prepare a folder structure for ${project.ifBlank { "a new project" }}."
+            "find_duplicates", "duplicate_report" -> if (query.contains("image", true)) "Find all duplicate images." else "Find duplicate files."
+            "largest_report", "storage_report" -> "Create a report of my largest files."
+            "summarize_pdfs", "summarize_document" -> "Summarize every PDF in my Documents folder."
+            "project_scaffold", "propose_workflow" -> "Prepare a folder structure for ${project.ifBlank { "a new project" }}."
             "organize_workspace" -> "Organize my Downloads folder."
-            "search_index" -> if (query.isNotBlank()) "Find documents containing $query." else "Find files."
-            "system_status" -> "Check system status."
+            "search_index", "search_files" -> if (query.isNotBlank()) "Find documents containing $query." else "Find files."
+            "system_status", "device_status" -> "Check system status."
+            "recall_memory" -> "What do you remember about me?"
+            "create_note" -> if (query.isNotBlank()) "Remember that $query" else return null
+            "torch" -> if (query.equals("off", true)) "torch off" else "torch on"
+            "open_app" -> if (query.isNotBlank()) "open $query" else return null
+            "set_alarm" -> if (query.isNotBlank()) "set alarm $query" else return null
+            "set_reminder" -> if (query.isNotBlank()) "remind me $query" else return null
+            "health_check" -> "health check"
             else -> return null
         }
         return ParsedToolIntent(tool = tool, query = query, project = project, canonicalCommand = canonical)

@@ -26,9 +26,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.core.ai.GgufHeaderParser
+import com.example.core.ai.LlamaNativeBridge
 import com.example.core.common.Formatters
 import com.example.domain.model.DeviceHardwareSnapshot
+import com.example.domain.model.FlashAttnMode
+import com.example.domain.model.LlamaDiagnosticConfig
 import com.example.domain.model.ModelRuntimeState
 import com.example.domain.model.ModelRuntimeStatus
 import com.example.ui.theme.DotMatrixDivider
@@ -59,6 +72,9 @@ fun ModelSetupScreen(
     onCopyInternal: () -> Unit,
     onLoadModel: () -> Unit,
     onUnloadModel: () -> Unit,
+    onUpdateDiagConfig: (LlamaDiagnosticConfig) -> Unit = {},
+    onReloadWithConfig: (LlamaDiagnosticConfig) -> Unit = {},
+    onRunDecode1Test: () -> Unit = {},
     onRunRawTest: () -> Unit = {},
     onRunSmokeTest: () -> Unit = {},
     onRunBanglaTest: () -> Unit = {},
@@ -68,6 +84,12 @@ fun ModelSetupScreen(
     onClose: () -> Unit,
 ) {
     BackHandler { onClose() }
+    val buildInfo = remember(modelState.nativeBuildInfo) {
+        LlamaNativeBridge.parseBuildInfo(modelState.nativeBuildInfo)
+    }
+    var draftCfg by remember(modelState.diagConfig) {
+        mutableStateOf(modelState.diagConfig)
+    }
 
     Column(
         modifier = Modifier
@@ -120,6 +142,21 @@ fun ModelSetupScreen(
                     Spacer(Modifier.height(6.dp))
                     InfoRow("LLAMA.CPP BUILD", modelState.llamaVersion)
                 }
+                if (buildInfo.arch.isNotBlank() && buildInfo.arch != "unknown") {
+                    InfoRow("ARM ARCH / BACKEND", "${buildInfo.arch} · ${buildInfo.backend} (ngl=0)")
+                }
+                if (buildInfo.sysInfo.isNotBlank()) {
+                    InfoRow("CPU FEATURES", buildInfo.cpuFeaturesSummary())
+                }
+                val socLine = listOf(
+                    hardware.socModel.takeIf { it.isNotBlank() },
+                    hardware.hardware.takeIf { it.isNotBlank() },
+                    hardware.supportedAbis.takeIf { it.isNotBlank() } ?: hardware.cpuAbi,
+                ).filterNotNull().joinToString(" · ")
+                if (socLine.isNotBlank()) {
+                    InfoRow("DEVICE SOC / ABI", socLine)
+                }
+                InfoRow("ACTIVE A/B CONFIG", modelState.diagConfig.shortLabel())
                 if (modelState.loadModeLabel.isNotBlank()) {
                     InfoRow("LOAD MODE", modelState.loadModeLabel.uppercase())
                 }
@@ -131,6 +168,15 @@ fun ModelSetupScreen(
                 }
                 if (modelState.lastTtftMs >= 0L) {
                     InfoRow("TIME TO FIRST TOKEN", "${modelState.lastTtftMs} ms")
+                }
+                if (modelState.lastComputeError.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "LAST COMPUTE ERROR: ${modelState.lastComputeError}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SignalRed,
+                        modifier = Modifier.testTag("model_setup_last_compute_error"),
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 VerificationChecklistRow(modelState = modelState)
@@ -160,9 +206,84 @@ fun ModelSetupScreen(
                 }
             }
 
-            // On-device generation diagnostics & acceptance tests
+            // A/B Diagnostics Toggles (no rebuild needed — persisted + one-tap reload)
+            if (modelState.headerInfo?.isValid == true && modelState.nativeLibraryLoaded) {
+                GhostPanel(borderColor = if (draftCfg != modelState.diagConfig) SignalAmber else HairlineBorder) {
+                    SectionHeader(
+                        title = "A/B ENGINE CONFIG (CPU-ONLY)",
+                        meta = if (draftCfg != modelState.diagConfig) "UNSAVED" else "ACTIVE",
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Flip one setting at a time, tap RELOAD WITH CONFIG, then run DECODE-1. KV cache fixed at f16/f16, n_gpu_layers=0. ${modelState.diagConfig.fusedOpsNote}.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GlyphDim,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    ToggleGroupRow(
+                        label = "FLASH ATTENTION (default: OFF)",
+                        options = FlashAttnMode.entries.map { it.label to (draftCfg.flashAttnMode == it) },
+                        onSelect = { idx ->
+                            val next = draftCfg.copy(flashAttnMode = FlashAttnMode.entries[idx])
+                            draftCfg = next
+                            onUpdateDiagConfig(next)
+                        },
+                        tagPrefix = "diag_fa",
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    ToggleGroupRow(
+                        label = "BATCH / UBATCH (default: 32/32)",
+                        options = LlamaDiagnosticConfig.BATCH_PRESETS.map { (b, ub) ->
+                            "$b/$ub" to (draftCfg.batchSize == b && draftCfg.ubatchSize == ub)
+                        },
+                        onSelect = { idx ->
+                            val (b, ub) = LlamaDiagnosticConfig.BATCH_PRESETS[idx]
+                            val next = draftCfg.copy(batchSize = b, ubatchSize = ub)
+                            draftCfg = next
+                            onUpdateDiagConfig(next)
+                        },
+                        tagPrefix = "diag_batch",
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    ToggleGroupRow(
+                        label = "THREADS",
+                        options = LlamaDiagnosticConfig.THREAD_PRESETS.map { t ->
+                            "$t THR" to (draftCfg.threads == t)
+                        },
+                        onSelect = { idx ->
+                            val next = draftCfg.copy(threads = LlamaDiagnosticConfig.THREAD_PRESETS[idx])
+                            draftCfg = next
+                            onUpdateDiagConfig(next)
+                        },
+                        tagPrefix = "diag_thr",
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    ToggleGroupRow(
+                        label = "CONTEXT WINDOW (KV: f16/f16)",
+                        options = LlamaDiagnosticConfig.CTX_PRESETS.map { c ->
+                            "$c" to (draftCfg.contextLength == c)
+                        },
+                        onSelect = { idx ->
+                            val next = draftCfg.copy(contextLength = LlamaDiagnosticConfig.CTX_PRESETS[idx])
+                            draftCfg = next
+                            onUpdateDiagConfig(next)
+                        },
+                        tagPrefix = "diag_ctx",
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    GhostActionButton(
+                        label = "RELOAD WITH CONFIG (${draftCfg.flashAttnMode.label} · ${draftCfg.batchSize}/${draftCfg.ubatchSize} · ${draftCfg.threads}T)",
+                        onClick = { onReloadWithConfig(draftCfg) },
+                        primary = draftCfg != modelState.diagConfig,
+                        enabled = !smokeTestRunning && modelState.status != ModelRuntimeStatus.LOADING,
+                        modifier = Modifier.fillMaxWidth().testTag("model_setup_reload_cfg"),
+                    )
+                }
+            }
+
+            // On-device generation diagnostics & minimal repro acceptance tests (DECODE-1 first)
             if (modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING || smokeTestOutput.isNotBlank() || modelState.genElapsedMs > 0L) {
-                GhostPanel(borderColor = if (smokeTestRunning) SignalCyan else SignalGreen) {
+                GhostPanel(borderColor = if (smokeTestRunning) SignalCyan else if (modelState.lastComputeError.isNotBlank()) SignalRed else SignalGreen) {
                     SectionHeader(
                         title = "GENERATION DIAGNOSTICS & TESTS",
                         meta = if (smokeTestRunning) {
@@ -178,7 +299,7 @@ fun ModelSetupScreen(
                         InfoRow("ACTIVE TEST", smokeTestLabel)
                     } else {
                         Text(
-                            text = "Start with RAW COMPLETION to isolate template/EOS issues vs engine/sampler/JNI. Watchdogs: 30s TTFT · 15s mid-stream stall.",
+                            text = "Run DECODE-1 first (4-token raw prompt → 1 token) to isolate kernel compute errors fast. Compute errors abort in <1s; watchdogs: 30s TTFT · 15s stall.",
                             style = MaterialTheme.typography.labelSmall,
                             color = GlyphDim,
                         )
@@ -228,18 +349,23 @@ fun ModelSetupScreen(
                         )
                     } else if (modelState.status == ModelRuntimeStatus.READY_LOADED) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GhostActionButton(
+                                label = "1. DECODE-1 (4-TOK → 1-TOK)",
+                                onClick = onRunDecode1Test,
+                                primary = true,
+                                modifier = Modifier.fillMaxWidth().testTag("model_setup_decode1_run"),
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 GhostActionButton(
-                                    label = "RAW COMPLETION",
+                                    label = "2. RAW COMPLETION",
                                     onClick = onRunRawTest,
-                                    primary = true,
                                     modifier = Modifier.weight(1f).testTag("model_setup_raw_run"),
                                 )
                                 GhostActionButton(
-                                    label = "CHAT SMOKE (2+2)",
+                                    label = "3. CHAT SMOKE (2+2)",
                                     onClick = onRunSmokeTest,
                                     modifier = Modifier.weight(1f).testTag("model_setup_smoke_run"),
                                 )
@@ -249,18 +375,18 @@ fun ModelSetupScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 GhostActionButton(
-                                    label = "BANGLA TEST",
+                                    label = "4. BANGLA TEST",
                                     onClick = onRunBanglaTest,
                                     modifier = Modifier.weight(1f).testTag("model_setup_bangla_run"),
                                 )
                                 GhostActionButton(
-                                    label = "LONG (CANCEL)",
+                                    label = "5. LONG (CANCEL)",
                                     onClick = onRunLongCancelTest,
                                     modifier = Modifier.weight(1f).testTag("model_setup_long_run"),
                                 )
                             }
                             GhostActionButton(
-                                label = "WATCHDOG (OVERSIZED)",
+                                label = "6. WATCHDOG (OVERSIZED)",
                                 onClick = onRunWatchdogTest,
                                 modifier = Modifier.fillMaxWidth().testTag("model_setup_watchdog_run"),
                             )
@@ -407,13 +533,60 @@ private fun CheckChip(label: String, ok: Boolean, modifier: Modifier = Modifier)
 }
 
 @Composable
+private fun ToggleGroupRow(
+    label: String,
+    options: List<Pair<String, Boolean>>,
+    onSelect: (Int) -> Unit,
+    tagPrefix: String,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            options.forEachIndexed { idx, (text, selected) ->
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 56.dp)
+                        .background(if (selected) SurfacePanel else OledBlack)
+                        .border(1.dp, if (selected) SignalCyan else HairlineBorder)
+                        .clickable { onSelect(idx) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .testTag("${tagPrefix}_$idx"),
+                ) {
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) SignalCyan else GlyphGrey,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun InfoRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = GlyphDim)
-        Text(value, style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = GlyphDim, modifier = Modifier.padding(end = 8.dp))
+        Text(
+            value,
+            style = MaterialTheme.typography.labelSmall,
+            color = GlyphWhite,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
     }
 }

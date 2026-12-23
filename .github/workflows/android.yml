@@ -11,7 +11,10 @@ env:
   JAVA_VERSION: "21"
   NDK_VERSION: "26.3.11579264"
   CMAKE_VERSION: "3.22.1"
-  LLAMA_CPP_REF: "master"
+  # Pinned stable SemVer release tag (Dec 2026); do NOT chase master.
+  LLAMA_CPP_REF: "v1.2.0"
+  # Conservative Snapdragon 7s Gen 3 (Cortex-A720/A520) ARM64 baseline (no SVE/SVE2, no i8mm).
+  GGML_CPU_ARM_ARCH: "armv8.2-a+dotprod"
 
 jobs:
   build-native-and-verify:
@@ -47,12 +50,15 @@ jobs:
             echo "Generated temporary CI debug.keystore"
           fi
 
-      - name: Clone llama.cpp (shallow)
+      - name: Clone llama.cpp (pinned stable tag, shallow)
         run: |
+          echo "=== LLAMA.CPP BUILD CONFIG ==="
+          echo "LLAMA_CPP_REF=${LLAMA_CPP_REF}"
+          echo "GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH}"
           git clone --depth 1 --branch "${LLAMA_CPP_REF}" https://github.com/ggml-org/llama.cpp.git "${GITHUB_WORKSPACE}/../llama.cpp"
           LLAMA_DIR="$(realpath "${GITHUB_WORKSPACE}/../llama.cpp")"
           echo "LLAMA_CPP_DIR=${LLAMA_DIR}" >> "$GITHUB_ENV"
-          echo "Bundled llama.cpp commit: $(git -C "${LLAMA_DIR}" rev-parse --short HEAD) ($(git -C "${LLAMA_DIR}" show -s --format=%cs HEAD))"
+          echo "Bundled llama.cpp ref=${LLAMA_CPP_REF} commit=$(git -C "${LLAMA_DIR}" rev-parse --short HEAD) ($(git -C "${LLAMA_DIR}" show -s --format=%cs HEAD))"
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
@@ -105,10 +111,15 @@ jobs:
       - name: Assemble debug APK with native llama.cpp (arm64-v8a)
         run: |
           set -o pipefail
+          echo "=== CMAKE / CPU FLAGS ==="
+          echo "ref=${LLAMA_CPP_REF} arch=${GGML_CPU_ARM_ARCH} GGML_NATIVE=OFF GGML_OPENCL=OFF GGML_VULKAN=OFF GGML_BLAS=OFF GGML_OPENMP=OFF"
           ./gradlew :app:assembleDebug \
             -PGHOST_BUILD_NATIVE=true \
             -PLLAMA_CPP_DIR="${LLAMA_CPP_DIR}" \
-            --stacktrace 2>&1 | tee /tmp/native-build.log
+            -PLLAMA_CPP_REF="${LLAMA_CPP_REF}" \
+            -PGGML_CPU_ARM_ARCH="${GGML_CPU_ARM_ARCH}" \
+            --info --stacktrace 2>&1 | tee /tmp/native-build.log | grep -E "GHOST//WORKER:|CMAKE_C_FLAGS|CMAKE_CXX_FLAGS|ARM_ARCH|error:|fatal error:|FAILED:|BUILD SUCCESSFUL|Task :" || true
+          test "${PIPESTATUS[0]}" -eq 0
 
       - name: Print native compile errors (if any)
         if: failure()

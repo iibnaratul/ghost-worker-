@@ -1,6 +1,7 @@
 package com.example.core.ai
 
 import com.example.domain.model.GgufHeaderInfo
+import com.example.domain.model.LlamaDiagnosticConfig
 import com.example.domain.model.ModelRuntimeState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,6 +17,7 @@ interface LocalLlmProvider {
 
     suspend fun inspectModel(uriString: String, displayName: String?): GgufHeaderInfo
     suspend fun configureModel(uriString: String, displayName: String?, contextLength: Int, threads: Int)
+    fun updateDiagnosticConfig(config: LlamaDiagnosticConfig) {}
     suspend fun copyModelToInternalStorage(uriString: String, displayName: String): Result<String>
     suspend fun loadModel(): Result<Unit>
     suspend fun unloadModel(reason: String? = null)

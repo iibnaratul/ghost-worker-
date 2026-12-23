@@ -116,4 +116,39 @@ class GhostWorkerRobolectricTest {
         val loadResult = provider.loadModel()
         assertTrue(loadResult.isFailure)
     }
+
+    @Test
+    fun `jarvis memory reminder and skill round trip backup and wipe cleanly`() = runTest {
+        val memId = db.jarvisMemoryDao().upsert(
+            com.example.data.local.database.JarvisMemoryEntity(
+                category = "PREFERENCE",
+                memoryKey = "preferred_language",
+                value = "Bangla",
+                source = "curiosity prompt",
+            )
+        )
+        db.reminderDao().insert(com.example.data.local.database.ReminderEntity(title = "Backup phone"))
+        db.skillDao().upsert(com.example.core.jarvis.SkillEngine.starterSkills().first())
+
+        val json = db.exportBackupJson()
+        assertTrue(json.contains("preferred_language"))
+        assertTrue(json.contains("Backup phone"))
+        assertTrue(json.contains("duplicate_audit"))
+
+        val db2 = Room.inMemoryDatabaseBuilder(context, GhostDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val restored = db2.importBackupJson(json)
+            assertEquals(3, restored)
+            assertEquals("Bangla", db2.jarvisMemoryDao().findByKey("preferred_language")?.value)
+            assertEquals(1, db2.reminderDao().getActive().size)
+            assertEquals(1, db2.skillDao().getAll().size)
+        } finally {
+            db2.close()
+        }
+
+        db.jarvisMemoryDao().deleteById(memId)
+        assertTrue(db.jarvisMemoryDao().getAll().isEmpty())
+    }
 }

@@ -26,10 +26,23 @@ import com.example.data.local.database.CommandMessageEntity
 import com.example.data.local.database.DocumentIntelligenceEntity
 import com.example.data.local.database.GhostDatabase
 import com.example.data.local.database.IndexedFileEntity
+import com.example.data.local.database.JarvisMemoryEntity
 import com.example.data.local.database.MemoryNoteEntity
 import com.example.data.local.database.PendingOperationEntity
+import com.example.data.local.database.ReminderEntity
+import com.example.data.local.database.SelfReportEntity
+import com.example.data.local.database.SkillEntity
+import com.example.data.local.database.SkillProposalEntity
+import com.example.data.local.database.TerminalLogEntity
 import com.example.data.local.database.WorkflowEntity
 import com.example.data.local.database.WorkflowRunEntity
+import com.example.core.jarvis.GhostReflectionWorker
+import com.example.core.jarvis.JarvisCoordinator
+import com.example.domain.model.DailyBrief
+import com.example.domain.model.HealthSnapshot
+import com.example.domain.model.JarvisSandboxEntry
+import com.example.domain.model.TruthLabel
+import com.example.domain.model.VoiceCapabilityStatus
 import com.example.data.local.preferences.GhostPreferences
 import com.example.data.local.preferences.GhostUserPrefs
 import com.example.domain.model.AgentPipelineStage
@@ -38,6 +51,8 @@ import com.example.domain.model.DocAnswerResult
 import com.example.domain.model.DuplicateGroup
 import com.example.domain.model.EngineType
 import com.example.domain.model.ExtractionStatus
+import com.example.domain.model.FlashAttnMode
+import com.example.domain.model.LlamaDiagnosticConfig
 import com.example.domain.model.LogSeverity
 import com.example.domain.model.ModelRuntimeState
 import com.example.domain.model.ModelRuntimeStatus
@@ -114,14 +129,33 @@ class GhostRepository(
     val userPrefs: Flow<GhostUserPrefs> = preferences.prefsFlow
     val modelState: StateFlow<ModelRuntimeState> = llmProvider.state
 
+    val jarvis: JarvisCoordinator = JarvisCoordinator(context, database, preferences)
+
+    val jarvisMemories: Flow<List<JarvisMemoryEntity>> = database.jarvisMemoryDao().observeAll()
+    val skills: Flow<List<SkillEntity>> = database.skillDao().observeAll()
+    val skillProposals: Flow<List<SkillProposalEntity>> = database.skillDao().observeProposals()
+    val selfReports: Flow<List<SelfReportEntity>> = database.selfReportDao().observeAll()
+    val terminalLogs: Flow<List<TerminalLogEntity>> = database.terminalLogDao().observeRecent()
+    val reminders: Flow<List<ReminderEntity>> = database.reminderDao().observeAll()
+
     val duplicateGroups: Flow<List<DuplicateGroup>> = files.map { scanner.findDuplicateGroups(it) }
     val storageBreakdown: Flow<List<StorageBreakdownItem>> = files.map { scanner.computeStorageBreakdown(it) }
 
     suspend fun initialize() = withContext(Dispatchers.IO) {
         recoverInterruptedScans()
         seedDefaultWorkflowsIfEmpty()
+        jarvis.ensureSeeded()
         refreshAllFilesAccess()
         val prefs = preferences.prefsFlow.first()
+        llmProvider.updateDiagnosticConfig(
+            LlamaDiagnosticConfig(
+                contextLength = prefs.contextLength,
+                threads = prefs.threadCount,
+                batchSize = prefs.batchSize,
+                ubatchSize = prefs.ubatchSize,
+                flashAttnMode = FlashAttnMode.fromNativeCode(prefs.flashAttnCode),
+            )
+        )
         if (!prefs.modelUri.isNullOrBlank()) {
             llmProvider.configureModel(
                 uriString = prefs.modelUri,
@@ -532,9 +566,33 @@ class GhostRepository(
             val allDocs = documentDao.getAll()
             val dups = scanner.findDuplicateGroups(allFiles)
 
-            // When local GGUF model is loaded, attempt structured JSON intent routing first
+            // 1. Deterministic Jarvis router first (EN + BN + Banglish, instant zero-LLM execution)
+            val detMsg = jarvis.tryDeterministicCommand(
+                rawCommand = text,
+                hardware = getHardwareSnapshot(),
+                modelState = llmProvider.state.value,
+                duplicateGroupCount = dups.size,
+                duplicateWastedBytes = dups.sumOf { it.totalWastedBytes },
+                fileCount = allFiles.size,
+            )
+            if (detMsg != null) {
+                commandDao.insert(detMsg)
+                logEvent(
+                    AgentPipelineStage.EXECUTE,
+                    LogSeverity.INFO,
+                    PermissionLevel.entries.firstOrNull { it.code == detMsg.permissionLevel } ?: PermissionLevel.L0_READ,
+                    "JARVIS",
+                    "Executed '${detMsg.title}' deterministically (${detMsg.truthLabel}).",
+                )
+                val muted = preferences.prefsFlow.first().ttsMuted
+                jarvis.voice.speak(detMsg.body, muted)
+                return@withContext
+            }
+
+            // 2. When local GGUF model is loaded, attempt strict allow-listed JSON intent routing
             var effectiveCommand = text
             var routerLabel = EngineType.DETERMINISTIC_PLANNER.label
+            var llmTokens = 0
             val model = llmProvider.state.value
             if (model.status == ModelRuntimeStatus.READY_LOADED) {
                 val sb = StringBuilder()
@@ -543,6 +601,7 @@ class GhostRepository(
                     llmProvider.generateStream(intentPrompt, maxTokens = 96, temperature = 0.0f).collect { sb.append(it) }
                 }
                 if (genResult.isSuccess) {
+                    llmTokens = llmProvider.state.value.genTokenCount
                     val parsed = LlmIntentParser.parseAndValidate(sb.toString())
                     if (parsed != null) {
                         effectiveCommand = parsed.canonicalCommand
@@ -582,6 +641,7 @@ class GhostRepository(
             }
 
             _pipelineStage.value = AgentPipelineStage.REMEMBER
+            val truth = if (outcome.toolsUsed.isNotEmpty()) TruthLabel.VERIFIED else TruthLabel.DONT_KNOW
             commandDao.insert(
                 CommandMessageEntity(
                     role = "PLANNER",
@@ -590,6 +650,10 @@ class GhostRepository(
                     toolsUsed = outcome.toolsUsed.joinToString(" · "),
                     permissionLevel = outcome.permissionLevel.code,
                     pendingOpsCount = validatedOps.size,
+                    truthLabel = truth.code,
+                    engineLabel = routerLabel,
+                    sourceCitation = if (outcome.toolsUsed.isNotEmpty()) "AgentPlanner (${outcome.toolsUsed.joinToString(", ")})" else "no verified tool match",
+                    tokenCount = llmTokens,
                 )
             )
             logEvent(
@@ -1098,9 +1162,32 @@ class GhostRepository(
     suspend fun updateInferenceConfig(contextLength: Int, threads: Int, keepLoaded: Boolean) {
         preferences.setInferenceConfig(contextLength, threads, keepLoaded)
         val prefs = preferences.prefsFlow.first()
+        llmProvider.updateDiagnosticConfig(
+            llmProvider.state.value.diagConfig.copy(
+                contextLength = contextLength,
+                threads = threads,
+            )
+        )
         if (!prefs.modelUri.isNullOrBlank()) {
             llmProvider.configureModel(prefs.modelUri, prefs.modelDisplayName, contextLength, threads)
         }
+    }
+
+    suspend fun updateDiagnosticConfig(config: LlamaDiagnosticConfig) {
+        preferences.setDiagnosticConfig(
+            contextLength = config.contextLength,
+            threadCount = config.threads,
+            batchSize = config.batchSize,
+            ubatchSize = config.ubatchSize,
+            flashAttnCode = config.flashAttnMode.nativeCode,
+        )
+        llmProvider.updateDiagnosticConfig(config)
+    }
+
+    suspend fun reloadModelWithDiagnosticConfig(config: LlamaDiagnosticConfig): Result<Unit> {
+        updateDiagnosticConfig(config)
+        llmProvider.unloadModel("Reloading with A/B config: ${config.shortLabel()}")
+        return llmProvider.loadModel()
     }
 
     suspend fun updateWatcherConfig(enabled: Boolean, intervalMinutes: Int) {
@@ -1136,11 +1223,106 @@ class GhostRepository(
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 OutputStreamWriter(out, Charsets.UTF_8).use { it.write(json) }
             } ?: return@withContext Result.failure(IllegalStateException("Cannot open backup destination."))
+            preferences.setLastBackupAt(System.currentTimeMillis())
             logEvent(AgentPipelineStage.REMEMBER, LogSeverity.SUCCESS, PermissionLevel.L0_READ, "BACKUP", "Exported local JSON memory backup.")
             Result.success(json.length)
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    // --- Jarvis delegate operations ---
+
+    suspend fun saveJarvisMemory(category: String, key: String, value: String, source: String) =
+        withContext(Dispatchers.IO) {
+            val cleanKey = key.trim().lowercase(java.util.Locale.US).replace(Regex("[^a-z0-9_\\-]"), "_").take(36)
+                .ifBlank { "fact_${System.currentTimeMillis() % 10000}" }
+            val existing = database.jarvisMemoryDao().findByKey(cleanKey)
+            val now = System.currentTimeMillis()
+            if (existing != null) {
+                database.jarvisMemoryDao().update(existing.copy(category = category, value = value.trim(), source = source, updatedAt = now))
+            } else {
+                database.jarvisMemoryDao().upsert(
+                    JarvisMemoryEntity(category = category, memoryKey = cleanKey, value = value.trim(), source = source, createdAt = now, updatedAt = now)
+                )
+            }
+            logEvent(AgentPipelineStage.REMEMBER, LogSeverity.INFO, PermissionLevel.L2_PROPOSE, "MEMORY", "Saved Jarvis memory '$cleanKey' ($category).")
+        }
+
+    suspend fun deleteJarvisMemory(id: Long) = withContext(Dispatchers.IO) {
+        database.jarvisMemoryDao().deleteById(id)
+    }
+
+    suspend fun wipeJarvisMemories() = withContext(Dispatchers.IO) {
+        database.jarvisMemoryDao().wipeAll()
+        logEvent(AgentPipelineStage.REMEMBER, LogSeverity.SECURITY, PermissionLevel.L4_RESTRICTED, "MEMORY", "Owner wiped all Jarvis personal memories.")
+    }
+
+    suspend fun addReminder(title: String) = withContext(Dispatchers.IO) {
+        if (title.isNotBlank()) database.reminderDao().insert(ReminderEntity(title = title.trim()))
+    }
+
+    suspend fun toggleReminder(id: Long, done: Boolean) = withContext(Dispatchers.IO) {
+        database.reminderDao().setDone(id, done)
+    }
+
+    suspend fun deleteReminder(id: Long) = withContext(Dispatchers.IO) {
+        database.reminderDao().deleteById(id)
+    }
+
+    suspend fun buildDailyBrief(): DailyBrief {
+        val pending = database.operationDao().getAll().count { it.status == OperationStatus.PENDING.name }
+        return jarvis.buildDailyBrief(getHardwareSnapshot(), pending)
+    }
+
+    suspend fun buildHealthSnapshot(): HealthSnapshot =
+        jarvis.buildHealthSnapshot(getHardwareSnapshot(), llmProvider.state.value)
+
+    suspend fun runTerminalCommand(command: String, cwd: String): TerminalLogEntity =
+        jarvis.runTerminalCommand(command, cwd)
+
+    suspend fun clearTerminalLogs() = withContext(Dispatchers.IO) {
+        database.terminalLogDao().clearAll()
+    }
+
+    fun listSandboxDir(relativePath: String): List<JarvisSandboxEntry> =
+        jarvis.listSandboxDir(relativePath)
+
+    suspend fun runReflectionCycle(triggerSource: String = "MANUAL") =
+        jarvis.runReflectionCycle(triggerSource, llmProvider.state.value).also { res ->
+            logEvent(
+                AgentPipelineStage.REMEMBER,
+                LogSeverity.INFO,
+                PermissionLevel.L1_ANALYZE,
+                "REFLECT",
+                "Self-report generated ($triggerSource, ${res.newProposals.size} proposal(s)).",
+            )
+        }
+
+    suspend fun setReflectionSchedule(enabled: Boolean) {
+        preferences.setReflectionEnabled(enabled)
+        GhostReflectionWorker.schedule(context, enabled)
+    }
+
+    suspend fun testSkill(skill: SkillEntity): String = jarvis.testSkill(skill)
+    suspend fun proposeSkillEdit(skill: SkillEntity, note: String): SkillProposalEntity = jarvis.proposeSampleSkillEdit(skill, note)
+    suspend fun approveSkillProposal(proposal: SkillProposalEntity): Result<String> = jarvis.approveProposal(proposal)
+    suspend fun rejectSkillProposal(proposal: SkillProposalEntity) = jarvis.rejectProposal(proposal)
+    suspend fun rollbackSkill(skill: SkillEntity): Result<String> = jarvis.rollbackSkill(skill)
+
+    fun getVoiceStatus(): VoiceCapabilityStatus = jarvis.voice.getStatus()
+    suspend fun setTtsMuted(muted: Boolean) {
+        preferences.setTtsMuted(muted)
+        if (muted) jarvis.voice.stopSpeaking()
+    }
+
+    suspend fun skipCuriosityQuestion(key: String) = preferences.markCuriositySkipped(key)
+
+    suspend fun runMaintenanceClearScratch(): Int = withContext(Dispatchers.IO) {
+        val scratch = File(jarvis.sandbox.rootDir, "scratch")
+        var n = 0
+        scratch.listFiles().orEmpty().forEach { if (it.isFile && it.delete()) n++ }
+        n
     }
 
     suspend fun importBackupFromUri(uri: Uri): Result<Int> = withContext(Dispatchers.IO) {

@@ -9,6 +9,7 @@ import android.os.StatFs
 import androidx.documentfile.provider.DocumentFile
 import com.example.core.common.Formatters
 import com.example.domain.model.GgufHeaderInfo
+import com.example.domain.model.LlamaDiagnosticConfig
 import com.example.domain.model.ModelRuntimeState
 import com.example.domain.model.ModelRuntimeStatus
 import kotlinx.coroutines.CancellationException
@@ -81,14 +82,23 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
             ""
         }
 
+    private fun readBuildInfoSafe(): String =
+        if (LlamaNativeBridge.isNativeLoaded) {
+            runCatching { LlamaNativeBridge.nativeGetBuildInfo() }.getOrDefault("")
+        } else {
+            ""
+        }
+
     private fun initialState(): ModelRuntimeState {
         val ver = readLlamaVersionSafe()
+        val buildInfo = readBuildInfoSafe()
         return if (LlamaNativeBridge.isNativeLoaded) {
             ModelRuntimeState(
                 status = ModelRuntimeStatus.UNCONFIGURED,
                 nativeLibraryLoaded = true,
                 llamaVersion = ver,
-                statusDetail = "Native $ver ready. Select a local .gguf model file (SmolLM2 / Qwen3).",
+                nativeBuildInfo = buildInfo,
+                statusDetail = "Native $ver ready. Select a local .gguf model file (SmolLM2 / Qwen2.5 / Qwen3).",
                 statusDetailBn = "নেটিভ $ver রানটাইম প্রস্তুত। স্থানীয় .gguf মডেল ফাইল নির্বাচন করুন।",
             )
         } else {
@@ -189,6 +199,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
             nativeLibraryLoaded = LlamaNativeBridge.isNativeLoaded,
             nativeError = LlamaNativeBridge.loadError,
             llamaVersion = ver,
+            nativeBuildInfo = readBuildInfoSafe(),
             modelUri = uriString,
             modelDisplayName = displayName ?: header.modelName.ifBlank { "model.gguf" },
             isCopiedInternal = isInternal,
@@ -198,10 +209,40 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
             headerInfo = header,
             contextLength = contextLength,
             threadCount = threads,
+            diagConfig = _state.value.diagConfig.copy(
+                contextLength = contextLength,
+                threads = threads,
+            ),
             estimatedRamBytes = estimatedRam,
             ramCheckSummary = ramCheck,
             statusDetail = en,
             statusDetailBn = bn,
+        )
+    }
+
+    override fun updateDiagnosticConfig(config: LlamaDiagnosticConfig) {
+        val cur = _state.value
+        val safeCtx = config.contextLength.coerceIn(512, 8192)
+        val safeBatch = config.batchSize.coerceIn(8, safeCtx)
+        val safeUbatch = config.ubatchSize.coerceIn(8, safeBatch)
+        val safeThr = config.threads.coerceIn(1, 8)
+        val normalized = config.copy(
+            contextLength = safeCtx,
+            threads = safeThr,
+            batchSize = safeBatch,
+            ubatchSize = safeUbatch,
+        )
+        val estimated = if (cur.headerInfo?.isValid == true) {
+            estimateRamBytes(cur.headerInfo.fileSizeBytes, safeCtx)
+        } else {
+            cur.estimatedRamBytes
+        }
+        _state.value = cur.copy(
+            contextLength = safeCtx,
+            threadCount = safeThr,
+            diagConfig = normalized,
+            estimatedRamBytes = estimated,
+            ramCheckSummary = if (cur.headerInfo?.isValid == true) buildRamCheckSummary(estimated) else cur.ramCheckSummary,
         )
     }
 
@@ -366,15 +407,21 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
             )
         }
 
+        val cfg = current.diagConfig.copy(
+            contextLength = current.contextLength,
+            threads = current.threadCount,
+        )
         val storageLabel = if (uriString.startsWith("file://")) "APP-PRIVATE COPY" else "SAF FD (/proc/self/fd)"
         _state.value = current.copy(
             status = ModelRuntimeStatus.LOADING,
             llamaVersion = ver,
+            diagConfig = cfg,
             storageModeLabel = storageLabel,
             estimatedRamBytes = estimated,
             ramCheckSummary = ramSummary,
-            statusDetail = "Loading GGUF weights via $storageLabel (ctx=${current.contextLength}, thr=${current.threadCount})...",
-            statusDetailBn = "ডেডিকেটেড থ্রেডে GGUF মডেল লোড হচ্ছে (ctx=${current.contextLength})...",
+            lastComputeError = "",
+            statusDetail = "Loading GGUF via $storageLabel (${cfg.shortLabel()})...",
+            statusDetailBn = "ডেডিকেটেড থ্রেডে GGUF মডেল লোড হচ্ছে (${cfg.shortLabel()})...",
         )
 
         try {
@@ -390,7 +437,15 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 }
                 val realPath = realFile.absolutePath
                 require(!realPath.startsWith("content://")) { "Refusing content:// URI as filesystem path." }
-                handle = LlamaNativeBridge.nativeLoadModel(-1, realPath, current.contextLength, current.threadCount)
+                handle = LlamaNativeBridge.nativeLoadModelEx(
+                    fd = -1,
+                    modelPath = realPath,
+                    contextLength = cfg.contextLength,
+                    threads = cfg.threads,
+                    batchSize = cfg.batchSize,
+                    ubatchSize = cfg.ubatchSize,
+                    flashAttnMode = cfg.flashAttnMode.nativeCode,
+                )
             } else {
                 val pfd = context.contentResolver.openFileDescriptor(Uri.parse(uriString), "r")
                     ?: return@withContext failWith(
@@ -398,25 +453,37 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                         "Cannot open file descriptor for SAF model URI. Try COPY INTERNAL.",
                         "SAF মডেল ফাইলের অনুমতি বা অ্যাক্সেস পাওয়া যায়নি। COPY INTERNAL চেষ্টা করুন।"
                     )
-                handle = LlamaNativeBridge.nativeLoadModel(pfd.fd, "", current.contextLength, current.threadCount)
+                handle = LlamaNativeBridge.nativeLoadModelEx(
+                    fd = pfd.fd,
+                    modelPath = "",
+                    contextLength = cfg.contextLength,
+                    threads = cfg.threads,
+                    batchSize = cfg.batchSize,
+                    ubatchSize = cfg.ubatchSize,
+                    flashAttnMode = cfg.flashAttnMode.nativeCode,
+                )
                 if (handle >= 1L) openPfd = pfd else pfd.close()
             }
 
             val logs = readNativeLogsSafe()
             val loadMode = readLoadModeSafe()
+            val buildInfo = readBuildInfoSafe()
 
             if (handle >= 1L) {
                 nativeHandle = handle
                 _state.value = _state.value.copy(
                     status = ModelRuntimeStatus.READY_LOADED,
                     llamaVersion = ver,
+                    nativeBuildInfo = buildInfo,
                     storageModeLabel = storageLabel,
                     loadModeLabel = loadMode.ifBlank { "mmap" },
+                    diagConfig = cfg,
                     estimatedRamBytes = estimated,
                     ramCheckSummary = ramSummary,
+                    lastComputeError = "",
                     nativeLogTail = logs,
-                    statusDetail = "Loaded in RAM (id=$handle, mode=${loadMode.ifBlank { "mmap" }}, ctx=${current.contextLength}, thr=${current.threadCount}).",
-                    statusDetailBn = "মডেল RAM-এ লোড হয়েছে (mode=${loadMode.ifBlank { "mmap" }}, ctx=${current.contextLength})।",
+                    statusDetail = "Loaded (id=$handle, mode=${loadMode.ifBlank { "mmap" }}, ${cfg.shortLabel()}).",
+                    statusDetailBn = "মডেল RAM-এ লোড হয়েছে (${cfg.shortLabel()})।",
                 )
                 return@withContext Result.success(Unit)
             }
@@ -613,7 +680,8 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                     }
                     val isTimeout = timeoutKind != null
                     _state.value = _state.value.copy(
-                        status = if (isTimeout) ModelRuntimeStatus.ERROR else ModelRuntimeStatus.READY_LOADED,
+                        // Always return to READY_LOADED idle (never stuck) so A/B toggles & reload/retest stay immediately usable.
+                        status = ModelRuntimeStatus.READY_LOADED,
                         genPhase = when (timeoutKind) {
                             "TTFT" -> "TIMEOUT_TTFT"
                             "STALL" -> "TIMEOUT_STALL"
@@ -627,6 +695,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                         lastTemplateMode = finalStats.templateMode,
                         lastSamplerSummary = finalStats.samplerSummary,
                         lastStopIdsSummary = finalStats.stopIdsSummary,
+                        lastComputeError = if (isTimeout) finalStats.lastError.ifBlank { en } else "",
                         statusDetail = en,
                         statusDetailBn = bn,
                         nativeLogTail = logs,
@@ -641,23 +710,17 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
 
                 if (result < 0) {
                     val lastPhase = finalStats.phase.ifBlank { _state.value.genPhase }
-                    val (en, bn) = when (result) {
-                        -3 -> "Prompt exceeded context window (${_state.value.contextLength} tokens, stage=$lastPhase, code=-3)." to
-                            "প্রম্পট কনটেক্সট সীমা (${_state.value.contextLength} টোকেন) অতিক্রম করেছে (কোড=-3)।"
-                        -2 -> "Out of memory initializing sampler or batch (code=-2)." to
-                            "স্যাম্পলার বা ব্যাচ তৈরিতে মেমোরি শেষ (OOM, কোড=-2)।"
-                        -4 -> "Tokenization or llama_process failed (stage=$lastPhase, code=-4). See native log below." to
-                            "টোকেনাইজ বা প্রসেস ব্যর্থ হয়েছে (ধাপ=$lastPhase, কোড=-4)।"
-                        -5 -> "Missing JNI TokenCallback method (code=-5)." to
-                            "JNI কলব্যাক মেথড পাওয়া যায়নি (কোড=-5)।"
-                        -6 -> "Invalid native session handle ($handle, code=-6). Reload model." to
-                            "অবৈধ নেটিভ সেশন হ্যান্ডেল ($handle, কোড=-6)। পুনরায় লোড করুন।"
-                        else -> "Inference failed (native code $result, stage=$lastPhase). See native log below." to
-                            "ইনফারেন্স ব্যর্থ হয়েছে (কোড $result, ধাপ=$lastPhase)। নিচের লগ দেখুন।"
-                    }
+                    val (en, bn) = LlamaNativeBridge.describeGenError(
+                        code = result,
+                        contextLength = _state.value.contextLength,
+                        lastPhase = lastPhase,
+                        handle = handle,
+                        lastErr = finalStats.lastError,
+                    )
                     _state.value = _state.value.copy(
-                        status = if (result == -2) ModelRuntimeStatus.OUT_OF_MEMORY else ModelRuntimeStatus.ERROR,
-                        genPhase = "ERROR_$result",
+                        // Return to READY_LOADED idle (not stuck/locked) on compute/decode errors; keep full error + native log visible.
+                        status = if (result == -2) ModelRuntimeStatus.OUT_OF_MEMORY else ModelRuntimeStatus.READY_LOADED,
+                        genPhase = if (result == LlamaNativeBridge.ERR_COMPUTE_FAILED.toInt()) "COMPUTE_ERR_-13" else "ERROR_$result",
                         genElapsedMs = totalElapsed,
                         genTokenCount = finalSampled,
                         genJniEmits = finalEmits,
@@ -665,6 +728,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                         lastTemplateMode = finalStats.templateMode,
                         lastSamplerSummary = finalStats.samplerSummary,
                         lastStopIdsSummary = finalStats.stopIdsSummary,
+                        lastComputeError = finalStats.lastError.ifBlank { en },
                         statusDetail = en,
                         statusDetailBn = bn,
                         nativeLogTail = logs,

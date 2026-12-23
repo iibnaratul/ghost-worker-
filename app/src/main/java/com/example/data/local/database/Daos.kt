@@ -219,9 +219,129 @@ interface CommandMessageDao {
     @Query("SELECT * FROM command_messages ORDER BY timestamp ASC")
     fun observeAll(): Flow<List<CommandMessageEntity>>
 
+    @Query("SELECT * FROM command_messages ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int = 100): List<CommandMessageEntity>
+
     @Insert
     suspend fun insert(message: CommandMessageEntity): Long
 
     @Query("DELETE FROM command_messages")
     suspend fun clearAll()
+}
+
+@Dao
+interface JarvisMemoryDao {
+    @Query("SELECT * FROM jarvis_memories ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<JarvisMemoryEntity>>
+
+    @Query("SELECT * FROM jarvis_memories ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<JarvisMemoryEntity>
+
+    @Query("SELECT * FROM jarvis_memories WHERE memoryKey = :key LIMIT 1")
+    suspend fun findByKey(key: String): JarvisMemoryEntity?
+
+    @Query("SELECT * FROM jarvis_memories WHERE memoryKey LIKE '%' || :q || '%' OR value LIKE '%' || :q || '%' OR category LIKE '%' || :q || '%' ORDER BY updatedAt DESC")
+    suspend fun search(q: String): List<JarvisMemoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: JarvisMemoryEntity): Long
+
+    @Update
+    suspend fun update(entry: JarvisMemoryEntity)
+
+    @Query("DELETE FROM jarvis_memories WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM jarvis_memories")
+    suspend fun wipeAll()
+}
+
+@Dao
+interface SkillDao {
+    @Query("SELECT * FROM jarvis_skills ORDER BY slug ASC")
+    fun observeAll(): Flow<List<SkillEntity>>
+
+    @Query("SELECT * FROM jarvis_skills ORDER BY slug ASC")
+    suspend fun getAll(): List<SkillEntity>
+
+    @Query("SELECT * FROM jarvis_skills WHERE slug = :slug LIMIT 1")
+    suspend fun findBySlug(slug: String): SkillEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(skill: SkillEntity): Long
+
+    @Update
+    suspend fun update(skill: SkillEntity)
+
+    @Query("SELECT * FROM jarvis_skill_versions WHERE skillId = :skillId ORDER BY version DESC")
+    fun observeVersions(skillId: Long): Flow<List<SkillVersionEntity>>
+
+    @Query("SELECT * FROM jarvis_skill_versions WHERE skillId = :skillId ORDER BY version DESC")
+    suspend fun getVersions(skillId: Long): List<SkillVersionEntity>
+
+    @Insert
+    suspend fun insertVersion(version: SkillVersionEntity): Long
+
+    @Query("SELECT * FROM jarvis_skill_proposals ORDER BY createdAt DESC")
+    fun observeProposals(): Flow<List<SkillProposalEntity>>
+
+    @Query("SELECT * FROM jarvis_skill_proposals ORDER BY createdAt DESC")
+    suspend fun getAllProposals(): List<SkillProposalEntity>
+
+    @Query("SELECT * FROM jarvis_skill_proposals WHERE status = 'REJECTED'")
+    suspend fun getRejectedProposals(): List<SkillProposalEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertProposal(proposal: SkillProposalEntity): Long
+
+    @Update
+    suspend fun updateProposal(proposal: SkillProposalEntity)
+}
+
+@Dao
+interface SelfReportDao {
+    @Query("SELECT * FROM jarvis_self_reports ORDER BY createdAt DESC LIMIT 50")
+    fun observeAll(): Flow<List<SelfReportEntity>>
+
+    @Query("SELECT * FROM jarvis_self_reports ORDER BY createdAt DESC LIMIT 1")
+    suspend fun getLatest(): SelfReportEntity?
+
+    @Insert
+    suspend fun insert(report: SelfReportEntity): Long
+}
+
+@Dao
+interface TerminalLogDao {
+    @Query("SELECT * FROM jarvis_terminal_logs ORDER BY timestamp DESC LIMIT 150")
+    fun observeRecent(): Flow<List<TerminalLogEntity>>
+
+    @Query("SELECT * FROM jarvis_terminal_logs ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int = 50): List<TerminalLogEntity>
+
+    @Insert
+    suspend fun insert(entry: TerminalLogEntity): Long
+
+    @Query("DELETE FROM jarvis_terminal_logs")
+    suspend fun clearAll()
+}
+
+@Dao
+interface ReminderDao {
+    @Query("SELECT * FROM jarvis_reminders ORDER BY done ASC, createdAt DESC")
+    fun observeAll(): Flow<List<ReminderEntity>>
+
+    @Query("SELECT * FROM jarvis_reminders WHERE done = 0 ORDER BY createdAt DESC")
+    suspend fun getActive(): List<ReminderEntity>
+
+    @Query("SELECT * FROM jarvis_reminders ORDER BY createdAt DESC")
+    suspend fun getAll(): List<ReminderEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(reminder: ReminderEntity): Long
+
+    @Query("UPDATE jarvis_reminders SET done = :done WHERE id = :id")
+    suspend fun setDone(id: Long, done: Boolean)
+
+    @Query("DELETE FROM jarvis_reminders WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }

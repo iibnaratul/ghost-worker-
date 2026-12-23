@@ -41,6 +41,7 @@ import com.example.data.local.database.ActivityLogEntity
 import com.example.data.local.database.AuthorizedFolderEntity
 import com.example.data.local.preferences.GhostUserPrefs
 import com.example.domain.model.AgentPipelineStage
+import com.example.domain.model.DailyBrief
 import com.example.domain.model.DeviceHardwareSnapshot
 import com.example.domain.model.ModelRuntimeState
 import com.example.domain.model.ModelRuntimeStatus
@@ -87,6 +88,11 @@ fun HomeScreen(
     onPickFolder: () -> Unit,
     onNavigate: (GhostTab) -> Unit,
     onQuickCommand: (String) -> Unit,
+    dailyBrief: DailyBrief? = null,
+    onOpenSkills: () -> Unit = {},
+    onOpenTerminal: () -> Unit = {},
+    onOpenSelfReport: () -> Unit = {},
+    onOpenHealth: () -> Unit = {},
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -175,6 +181,58 @@ fun HomeScreen(
                     modifier = Modifier.fillMaxWidth().height(2.dp),
                     color = SignalCyan,
                     trackColor = SurfacePanel,
+                )
+            }
+        }
+
+        // Honest Daily Brief (real battery, storage, pending approvals, reminders)
+        dailyBrief?.let { brief ->
+            item {
+                GhostPanel(borderColor = HairlineBorder, padding = 12.dp) {
+                    SectionHeader(title = "DAILY BRIEF", meta = "VERIFIED · ${if (brief.batteryPercent >= 0) "${brief.batteryPercent}%" else "—"}")
+                    Spacer(Modifier.height(4.dp))
+                    Text(brief.greeting, style = MaterialTheme.typography.labelLarge, color = GlyphWhite)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "Battery ${brief.batteryPercent}%${if (brief.isCharging) "⚡" else ""} · ${Formatters.bytes(brief.freeStorageBytes)} free · ${brief.pendingApprovals} pending · ${brief.remindersToday.size} reminder(s)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SignalCyan,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(brief.observation, style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
+                }
+            }
+        }
+
+        // Jarvis Modules Quick Hub
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickActionTile(
+                    icon = Icons.Outlined.AutoAwesome,
+                    label = "SKILLS",
+                    onClick = onOpenSkills,
+                    modifier = Modifier.weight(1f).testTag("home_open_skills"),
+                )
+                QuickActionTile(
+                    icon = Icons.Outlined.Bolt,
+                    label = "TERMINAL",
+                    onClick = onOpenTerminal,
+                    modifier = Modifier.weight(1f).testTag("home_open_terminal"),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickActionTile(
+                    icon = Icons.Outlined.Description,
+                    label = "SELF-REPORT",
+                    onClick = onOpenSelfReport,
+                    modifier = Modifier.weight(1f).testTag("home_open_self_report"),
+                )
+                QuickActionTile(
+                    icon = Icons.Outlined.Refresh,
+                    label = "HEALTH",
+                    onClick = onOpenHealth,
+                    modifier = Modifier.weight(1f).testTag("home_open_health"),
                 )
             }
         }

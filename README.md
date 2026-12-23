@@ -34,15 +34,21 @@ GHOST//WORKER supports two storage access modes:
 
 ---
 
-## Native Build & Generation Hang Fixes (`.github/workflows/android.yml`)
+## Native Build & Diagnostics (`.github/workflows/android.yml`)
 
 Native `libghost_llama.so` builds run in GitHub Actions CI (`JDK 21`, Android SDK, NDK `26.3.11579264`, CMake `3.22.1`, shallow-cloned `ggml-org/llama.cpp`) using `-PGHOST_BUILD_NATIVE=true -PLLAMA_CPP_DIR=/path/to/llama.cpp`. CI unzips `app-debug.apk`, lists `lib/arm64-v8a/*`, and fails loudly if `libghost_llama.so` is absent.
 
-Key `llama.cpp` JNI fixes included:
+- **Pinned release tag:** `LLAMA_CPP_REF="v1.2.0"` (Dec 2026 SemVer release — do **not** chase `master`).
+- **Conservative ARM64 flags:** `GGML_NATIVE=OFF`, `GGML_CPU_ARM_ARCH=armv8.2-a+dotprod` (no SVE/SVE2, no i8mm), CPU-only (`GGML_OPENCL=OFF`, `GGML_VULKAN=OFF`, `GGML_BLAS=OFF`, `GGML_OPENMP=OFF`, `GGML_LLAMAFILE=OFF`, `n_gpu_layers=0`, `offload_kqv=false`, `op_offload=false`).
+- **Default safe runtime config:** `flash_attn=OFF` (`LLAMA_FLASH_ATTN_TYPE_DISABLED`), `n_batch=32`, `n_ubatch=32`, `ctx=1024`, `KV=f16/f16`, CPU-only.
+- **Fail-fast compute-error latch:** Any `ggml_backend_sched_graph_compute_async` / `process_ubatch` error logged by `llama.cpp` immediately trips `g_compute_error_latched`, aborts `llama_process` via `ghost_abort_cb` in `<1s`, returns code `-13` (`ERR_COMPUTE_FAILED`), prints full stage + config + native log tail, and returns the UI to `READY_LOADED` (never locked or waiting 30s).
+- **A/B diagnostics toggles (no rebuild):** Flip `Flash Attention` (`OFF`/`AUTO`/`ON`), `batch/ubatch` (`32/32`, `16/16`, `64/64`, `128/64`, `256/128`), `threads` (`4`/`2`/`1`), and `ctx` (`512`/`1024`/`2048`), tap **RELOAD WITH CONFIG**, and run **`1. DECODE-1 (4-tok → 1-tok)`** first.
+
+Other JNI fixes preserved:
 - **Chat template:** Applies the GGUF model's embedded `tokenizer.chat_template` via `llama_model_chat_template` / `llama_chat_apply_template` (fallback: built-in `"chatml"` then inline ChatML `<|im_start|>...<|im_end|>`) and avoids double-BOS tokens.
 - **Stop tokens / EOS:** Stops on `llama_vocab_is_eog` and `<|im_end|>`, `<|endoftext|>`, `<|eot_id|>`, `<|end|>`, and `</s>` with suffix holdback.
-- **Greedy sampling:** Uses `llama_sampler_init_greedy()` when `temperature <= 0.001f` (fixes stall/undefined behavior at `temp = 0.0`).
-- **Cancellation & watchdog:** Installs `llama_set_abort_callback` so cancel interrupts prefill immediately, polls native atomic phase/token/elapsed/TTFT telemetry every 250 ms, and enforces a 30-second TTFT timeout watchdog surfacing the native log tail.
+- **Greedy sampling:** Uses `llama_sampler_init_greedy()` when `temperature <= 0.001f`.
+- **Cancellation & watchdog:** Installs `llama_set_abort_callback` so cancel and compute errors interrupt prefill immediately, with 30s TTFT and 15s mid-stream stall watchdogs.
 - **Opaque session IDs:** Avoids ARM64 Scudo `0xB4` tagged-pointer negative-handle failures by mapping sessions to positive integer IDs (`>= 1L`).
 
 ---
@@ -54,12 +60,13 @@ Key `llama.cpp` JNI fixes included:
 3. **Background monitoring:** Android Doze / App Standby limits background polling; WorkManager enforces a 15-minute minimum periodic interval with progress notifications and interrupted-scan recovery.
 4. **Deletion rollback:** Permanent filesystem / SAF deletion cannot be rolled back; renames, created folders, and written reports support rollback.
 5. **PDF extraction:** Pure-Kotlin extractor handles uncompressed and `FlateDecode` streams and detects `/Encrypt` PDFs; scanned image-only PDFs are flagged as `SCANNED_OR_EMPTY`.
-6. **Hardware verification:** Real-device `tokens/sec`, TTFT, and full-storage scan timings on **Nothing Phone 3a** cannot be measured in this cloud build environment.
+6. **Hardware verification:** Real-device `tokens/sec`, TTFT, and prefill compute stability on **Nothing Phone 3a** cannot be measured in this cloud build environment.
+7. **Fused ops toggle:** `llama.cpp v1.2.0` C API does not expose a runtime switch to disable fused ops; `flash_attn=OFF` and CPU-only (`ngl=0`, `op_offload=false`) are used as the safe baseline.
 
 ---
 
 ## Verification Status
 
 - Local JVM + Robolectric tests: run via `./gradlew :app:testDebugUnitTest`
-- Native `arm64-v8a` APK (`libghost_llama.so`): compiles in `.github/workflows/android.yml` after pushing to GitHub (no NDK/CMake in this container)
-- Nothing Phone 3a on-device streaming smoke test (`tok/s` + `TTFT`) & full-storage scan: **pending post-CI device test**
+- Native `arm64-v8a` APK (`libghost_llama.so`): compiles in `.github/workflows/android.yml` with pinned `v1.2.0` + `armv8.2-a+dotprod` after syncing to GitHub (no NDK/CMake in this container)
+- Nothing Phone 3a on-device **`DECODE-1`** + A/B toggle test & visible token streaming: **pending post-CI install**

@@ -38,7 +38,9 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.common.Formatters
 import com.example.data.local.database.DocumentIntelligenceEntity
+import com.example.data.local.database.JarvisMemoryEntity
 import com.example.data.local.database.MemoryNoteEntity
+import com.example.data.local.database.ReminderEntity
 import com.example.ui.theme.DotMatrixDivider
 import com.example.ui.theme.GhostActionButton
 import com.example.ui.theme.GhostChipButton
@@ -65,10 +67,21 @@ fun MemoryScreen(
     onDeleteNote: (Long) -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
+    jarvisMemories: List<JarvisMemoryEntity> = emptyList(),
+    reminders: List<ReminderEntity> = emptyList(),
+    onSaveJarvisMemory: (String, String, String) -> Unit = { _, _, _ -> },
+    onDeleteJarvisMemory: (Long) -> Unit = {},
+    onWipeJarvisMemories: () -> Unit = {},
+    onAddReminder: (String) -> Unit = {},
+    onToggleReminder: (Long, Boolean) -> Unit = { _, _ -> },
+    onDeleteReminder: (Long) -> Unit = {},
 ) {
     var mode by remember { mutableStateOf("DOCS") }
     var search by remember { mutableStateOf("") }
     var showAddNote by remember { mutableStateOf(false) }
+    var showAddJarvis by remember { mutableStateOf(false) }
+    var showAddReminder by remember { mutableStateOf(false) }
+    var confirmWipe by remember { mutableStateOf(false) }
 
     val filteredDocs = remember(documents, search) {
         if (search.isBlank()) documents
@@ -123,12 +136,23 @@ fun MemoryScreen(
                 modifier = Modifier.fillMaxWidth().testTag("memory_search_input"),
             )
             Spacer(Modifier.height(8.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 GhostChipButton(label = "DOCS (${documents.size})", selected = mode == "DOCS", onClick = { mode = "DOCS" })
                 GhostChipButton(label = "NOTES (${notes.size})", selected = mode == "NOTES", onClick = { mode = "NOTES" })
-                Spacer(Modifier.weight(1f))
-                if (mode == "NOTES") {
-                    GhostActionButton(label = "+ NOTE", onClick = { showAddNote = true }, primary = true)
+                GhostChipButton(label = "JARVIS (${jarvisMemories.size})", selected = mode == "JARVIS", onClick = { mode = "JARVIS" })
+                GhostChipButton(label = "REM (${reminders.size})", selected = mode == "REM", onClick = { mode = "REM" })
+            }
+            if (mode == "NOTES" || mode == "JARVIS" || mode == "REM") {
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (mode) {
+                        "NOTES" -> GhostActionButton(label = "+ NOTE", onClick = { showAddNote = true }, primary = true, modifier = Modifier.weight(1f))
+                        "JARVIS" -> {
+                            GhostActionButton(label = "+ MEMORY", onClick = { showAddJarvis = true }, primary = true, modifier = Modifier.weight(1f))
+                            GhostActionButton(label = "WIPE ALL", onClick = { confirmWipe = true }, destructive = true, enabled = jarvisMemories.isNotEmpty(), modifier = Modifier.weight(1f))
+                        }
+                        "REM" -> GhostActionButton(label = "+ REMINDER", onClick = { showAddReminder = true }, primary = true, modifier = Modifier.weight(1f))
+                    }
                 }
             }
         }
@@ -168,7 +192,7 @@ fun MemoryScreen(
                     }
                 }
             }
-        } else {
+        } else if (mode == "NOTES") {
             if (filteredNotes.isEmpty()) {
                 item {
                     GhostPanel {
@@ -194,6 +218,61 @@ fun MemoryScreen(
                         if (note.tagsCsv.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
                             Text("TAGS: ${note.tagsCsv}", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
+                        }
+                    }
+                }
+            }
+        } else if (mode == "JARVIS") {
+            val filteredMem = if (search.isBlank()) jarvisMemories else jarvisMemories.filter {
+                it.memoryKey.contains(search, true) || it.value.contains(search, true) || it.category.contains(search, true)
+            }
+            if (filteredMem.isEmpty()) {
+                item {
+                    GhostPanel {
+                        Text("NO JARVIS MEMORIES", style = MaterialTheme.typography.labelLarge, color = GlyphWhite)
+                        Spacer(Modifier.height(4.dp))
+                        Text("Teach preferences via Brain ('remember that ...'), curiosity prompts, or + MEMORY. Everything stays strictly on-device.", style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
+                    }
+                }
+            } else {
+                items(filteredMem, key = { "jm_${it.id}" }) { mem ->
+                    GhostPanel(padding = 12.dp) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(mem.memoryKey, style = MaterialTheme.typography.titleMedium, color = GlyphWhite)
+                                Text("Source: ${mem.source} · ${Formatters.dateTime(mem.updatedAt)}", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                            }
+                            SignalBadge(text = mem.category, color = SignalCyan, backgroundColor = SurfacePanel)
+                            IconButton(onClick = { onDeleteJarvisMemory(mem.id) }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete Jarvis memory", tint = SignalRed, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(mem.value, style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
+                    }
+                }
+            }
+        } else {
+            if (reminders.isEmpty()) {
+                item {
+                    GhostPanel {
+                        Text("NO REMINDERS", style = MaterialTheme.typography.labelLarge, color = GlyphWhite)
+                        Spacer(Modifier.height(4.dp))
+                        Text("Say 'remind me ...' in Brain or tap + REMINDER. Active reminders appear in Daily Brief.", style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
+                    }
+                }
+            } else {
+                items(reminders, key = { "rem_${it.id}" }) { r ->
+                    GhostPanel(padding = 12.dp) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(if (r.done) "[DONE] ${r.title}" else r.title, style = MaterialTheme.typography.titleMedium, color = if (r.done) GlyphDim else GlyphWhite)
+                                Text(Formatters.dateTime(r.createdAt), style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                            }
+                            GhostChipButton(label = if (r.done) "REOPEN" else "DONE", selected = r.done, onClick = { onToggleReminder(r.id, !r.done) })
+                            IconButton(onClick = { onDeleteReminder(r.id) }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete reminder", tint = SignalRed, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
                 }
@@ -231,6 +310,69 @@ fun MemoryScreen(
             dismissButton = {
                 TextButton(onClick = { showAddNote = false }) { Text("CANCEL", color = GlyphGrey) }
             },
+        )
+    }
+
+    if (showAddJarvis) {
+        var cat by remember { mutableStateOf("PREFERENCE") }
+        var key by remember { mutableStateOf("") }
+        var value by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddJarvis = false },
+            containerColor = SurfaceVoid,
+            titleContentColor = GlyphWhite,
+            title = { Text("ADD JARVIS MEMORY", style = MaterialTheme.typography.headlineSmall) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = cat, onValueChange = { cat = it }, label = { Text("Category (FACT/PREFERENCE/PROJECT/PERSON/DIARY/LESSON)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("Key (e.g. reply_style)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = value, onValueChange = { value = it }, label = { Text("Value") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = key.isNotBlank() && value.isNotBlank(), onClick = {
+                    onSaveJarvisMemory(cat.trim().uppercase(), key.trim(), value.trim())
+                    showAddJarvis = false
+                }) { Text("SAVE", color = GlyphWhite) }
+            },
+            dismissButton = { TextButton(onClick = { showAddJarvis = false }) { Text("CANCEL", color = GlyphGrey) } },
+        )
+    }
+
+    if (showAddReminder) {
+        var text by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddReminder = false },
+            containerColor = SurfaceVoid,
+            titleContentColor = GlyphWhite,
+            title = { Text("ADD REMINDER", style = MaterialTheme.typography.headlineSmall) },
+            text = {
+                OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("Reminder") }, singleLine = false, modifier = Modifier.fillMaxWidth())
+            },
+            confirmButton = {
+                TextButton(enabled = text.isNotBlank(), onClick = {
+                    onAddReminder(text.trim())
+                    showAddReminder = false
+                }) { Text("SAVE", color = GlyphWhite) }
+            },
+            dismissButton = { TextButton(onClick = { showAddReminder = false }) { Text("CANCEL", color = GlyphGrey) } },
+        )
+    }
+
+    if (confirmWipe) {
+        AlertDialog(
+            onDismissRequest = { confirmWipe = false },
+            containerColor = SurfaceVoid,
+            titleContentColor = SignalRed,
+            title = { Text("WIPE JARVIS MEMORY?", style = MaterialTheme.typography.headlineSmall) },
+            text = { Text("This permanently deletes all ${jarvisMemories.size} personal memory record(s) from local Room storage. Docs & Notes are unaffected.", color = GlyphGrey) },
+            confirmButton = {
+                TextButton(onClick = {
+                    onWipeJarvisMemories()
+                    confirmWipe = false
+                }) { Text("WIPE ALL", color = SignalRed) }
+            },
+            dismissButton = { TextButton(onClick = { confirmWipe = false }) { Text("CANCEL", color = GlyphGrey) } },
         )
     }
 }

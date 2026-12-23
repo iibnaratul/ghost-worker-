@@ -123,11 +123,52 @@ data class GgufHeaderInfo(
     val error: String? = null,
 )
 
+enum class FlashAttnMode(val nativeCode: Int, val label: String) {
+    DISABLED(0, "OFF"),
+    AUTO(-1, "AUTO"),
+    ENABLED(1, "ON");
+
+    companion object {
+        fun fromNativeCode(code: Int): FlashAttnMode = when (code) {
+            1 -> ENABLED
+            -1 -> AUTO
+            else -> DISABLED
+        }
+    }
+}
+
+data class LlamaDiagnosticConfig(
+    val contextLength: Int = 1024,
+    val threads: Int = 4,
+    val batchSize: Int = 32,
+    val ubatchSize: Int = 32,
+    val flashAttnMode: FlashAttnMode = FlashAttnMode.DISABLED,
+    val kvCacheType: String = "f16/f16",
+    val gpuLayers: Int = 0,
+    val fusedOpsNote: String = "No runtime fused-ops toggle in llama.cpp v1.2.0 C API; CPU-only",
+) {
+    fun shortLabel(): String =
+        "fa=${flashAttnMode.label} · b/ub=$batchSize/$ubatchSize · thr=$threads · ctx=$contextLength · kv=$kvCacheType · ngl=$gpuLayers"
+
+    companion object {
+        val BATCH_PRESETS: List<Pair<Int, Int>> = listOf(
+            32 to 32,
+            16 to 16,
+            64 to 64,
+            128 to 64,
+            256 to 128,
+        )
+        val THREAD_PRESETS: List<Int> = listOf(4, 2, 1)
+        val CTX_PRESETS: List<Int> = listOf(512, 1024, 2048)
+    }
+}
+
 data class ModelRuntimeState(
     val status: ModelRuntimeStatus = ModelRuntimeStatus.UNCONFIGURED,
     val nativeLibraryLoaded: Boolean = false,
     val nativeError: String? = null,
     val llamaVersion: String = "",
+    val nativeBuildInfo: String = "",
     val modelUri: String? = null,
     val modelDisplayName: String? = null,
     val isCopiedInternal: Boolean = false,
@@ -138,6 +179,7 @@ data class ModelRuntimeState(
     val headerInfo: GgufHeaderInfo? = null,
     val contextLength: Int = 1024,
     val threadCount: Int = 4,
+    val diagConfig: LlamaDiagnosticConfig = LlamaDiagnosticConfig(),
     val estimatedRamBytes: Long = 0L,
     val ramCheckSummary: String = "",
     val lastTokensPerSec: Float = 0f,
@@ -150,6 +192,7 @@ data class ModelRuntimeState(
     val lastTemplateMode: String = "",
     val lastSamplerSummary: String = "",
     val lastStopIdsSummary: String = "",
+    val lastComputeError: String = "",
     val statusDetail: String = "Select a local Qwen3-1.7B-Instruct .gguf file to inspect and configure.",
     val statusDetailBn: String = "স্থানীয় Qwen3-1.7B-Instruct .gguf ফাইল নির্বাচন করুন।",
     val nativeLogTail: String = "",
@@ -166,6 +209,9 @@ data class DeviceHardwareSnapshot(
     val freeStorageBytes: Long,
     val cpuAbi: String,
     val coreCount: Int,
+    val socModel: String = "",
+    val hardware: String = "",
+    val supportedAbis: String = "",
 )
 
 data class DocumentExtractionResult(

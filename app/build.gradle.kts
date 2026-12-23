@@ -27,11 +27,27 @@ android {
       }
       externalNativeBuild {
         cmake {
-          cppFlags += listOf("-std=c++17", "-O3", "-fvisibility=hidden")
-          val cmakeArgs = mutableListOf("-DANDROID_STL=c++_shared")
+          val armArch = project.findProperty("GGML_CPU_ARM_ARCH")?.toString()?.takeIf { it.isNotBlank() }
+            ?: "armv8.2-a+dotprod"
+          cFlags += listOf("-march=$armArch")
+          cppFlags += listOf("-std=c++17", "-O3", "-fvisibility=hidden", "-march=$armArch")
+          val cmakeArgs = mutableListOf(
+            "-DANDROID_STL=c++_shared",
+            "-DGGML_NATIVE=OFF",
+            "-DGGML_CPU_ARM_ARCH=$armArch",
+            "-DGGML_OPENCL=OFF",
+            "-DGGML_VULKAN=OFF",
+            "-DGGML_BLAS=OFF",
+            "-DGGML_OPENMP=OFF",
+            "-DGGML_LLAMAFILE=OFF",
+          )
           val llamaDir = project.findProperty("LLAMA_CPP_DIR")?.toString()
           if (!llamaDir.isNullOrBlank()) {
             cmakeArgs.add("-DLLAMA_CPP_DIR=$llamaDir")
+          }
+          val llamaRef = project.findProperty("LLAMA_CPP_REF")?.toString()
+          if (!llamaRef.isNullOrBlank()) {
+            cmakeArgs.add("-DGHOST_LLAMA_REF=$llamaRef")
           }
           arguments += cmakeArgs
         }

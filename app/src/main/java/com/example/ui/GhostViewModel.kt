@@ -19,12 +19,26 @@ import com.example.data.local.database.WorkflowEntity
 import com.example.data.local.database.WorkflowRunEntity
 import com.example.data.local.preferences.GhostUserPrefs
 import com.example.data.repository.GhostRepository
+import com.example.core.jarvis.CuriosityEngine
+import com.example.data.local.database.JarvisMemoryEntity
+import com.example.data.local.database.ReminderEntity
+import com.example.data.local.database.SelfReportEntity
+import com.example.data.local.database.SkillEntity
+import com.example.data.local.database.SkillProposalEntity
+import com.example.data.local.database.TerminalLogEntity
 import com.example.domain.model.AgentPipelineStage
+import com.example.domain.model.CuriosityQuestion
+import com.example.domain.model.DailyBrief
 import com.example.domain.model.DeviceHardwareSnapshot
 import com.example.domain.model.DocAnswerResult
 import com.example.domain.model.DuplicateGroup
+import com.example.domain.model.HealthSnapshot
+import com.example.domain.model.JarvisSandboxEntry
+import com.example.domain.model.LlamaDiagnosticConfig
 import com.example.domain.model.ModelRuntimeState
 import com.example.domain.model.StorageBreakdownItem
+import com.example.domain.model.VoiceCapabilityStatus
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +58,14 @@ enum class GhostTab(val route: String, val label: String) {
     MEMORY("memory", "MEMORY"),
     ACTIVITY("activity", "LOG"),
     SETTINGS("settings", "CONFIG"),
+}
+
+enum class JarvisOverlay {
+    NONE,
+    SKILLS,
+    TERMINAL,
+    SELF_REPORT,
+    HEALTH,
 }
 
 class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
@@ -125,10 +147,52 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
     val storageBreakdown: StateFlow<List<StorageBreakdownItem>> =
         repo.storageBreakdown.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    // --- Jarvis State ---
+    private val _jarvisOverlay = MutableStateFlow(JarvisOverlay.NONE)
+    val jarvisOverlay: StateFlow<JarvisOverlay> = _jarvisOverlay.asStateFlow()
+
+    private val _dailyBrief = MutableStateFlow<DailyBrief?>(null)
+    val dailyBrief: StateFlow<DailyBrief?> = _dailyBrief.asStateFlow()
+
+    private val _healthSnapshot = MutableStateFlow<HealthSnapshot?>(null)
+    val healthSnapshot: StateFlow<HealthSnapshot?> = _healthSnapshot.asStateFlow()
+
+    private val _sandboxCwd = MutableStateFlow("")
+    val sandboxCwd: StateFlow<String> = _sandboxCwd.asStateFlow()
+
+    private val _sandboxEntries = MutableStateFlow<List<JarvisSandboxEntry>>(emptyList())
+    val sandboxEntries: StateFlow<List<JarvisSandboxEntry>> = _sandboxEntries.asStateFlow()
+
+    val jarvisMemories: StateFlow<List<JarvisMemoryEntity>> =
+        repo.jarvisMemories.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val skills: StateFlow<List<SkillEntity>> =
+        repo.skills.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val skillProposals: StateFlow<List<SkillProposalEntity>> =
+        repo.skillProposals.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val selfReports: StateFlow<List<SelfReportEntity>> =
+        repo.selfReports.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val terminalLogs: StateFlow<List<TerminalLogEntity>> =
+        repo.terminalLogs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val reminders: StateFlow<List<ReminderEntity>> =
+        repo.reminders.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val curiosityQuestion: StateFlow<CuriosityQuestion?> = combine(jarvisMemories, userPrefs) { mems, prefs ->
+        val known = mems.map { it.memoryKey }.toSet()
+        val skipped = prefs.skippedCuriosityCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        CuriosityEngine.nextQuestion(known, skipped)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     init {
         viewModelScope.launch {
             repo.initialize()
             refreshHardware()
+            refreshDailyBrief()
+            browseSandboxDir("")
         }
     }
 
@@ -409,6 +473,34 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
         repo.llmProvider.cancelGeneration()
     }
 
+    fun updateDiagnosticConfig(config: LlamaDiagnosticConfig) {
+        viewModelScope.launch {
+            repo.updateDiagnosticConfig(config)
+        }
+    }
+
+    fun reloadModelWithConfig(config: LlamaDiagnosticConfig) {
+        if (_smokeTestRunning.value) return
+        viewModelScope.launch {
+            _smokeTestOutput.value = ""
+            _smokeTestLabel.value = "RELOAD (${config.shortLabel()})"
+            val res = repo.reloadModelWithDiagnosticConfig(config)
+            res.onSuccess { emitToast("Reloaded: ${config.shortLabel()}") }
+                .onFailure { emitToast(it.message ?: "Reload failed.") }
+            refreshHardware()
+        }
+    }
+
+    fun runDecode1Test() = runDiagnosticGeneration(
+        label = "DECODE-1 (4-tok → 1-tok)",
+        prompt = "2 + 2 =",
+        maxTokens = 1,
+        temperature = 0.0f,
+        topP = 0.9f,
+        topK = 40,
+        useChatTemplate = false,
+    )
+
     fun runRawCompletionTest() = runDiagnosticGeneration(
         label = "RAW COMPLETION (no template)",
         prompt = "The capital of Bangladesh is",
@@ -554,6 +646,181 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
             repo.importBackupFromUri(uri)
                 .onSuccess { emitToast("Restored $it memory record(s).") }
                 .onFailure { emitToast("Restore failed: ${it.message}") }
+        }
+    }
+
+    // --- Jarvis UI Actions ---
+
+    fun openJarvisOverlay(overlay: JarvisOverlay) {
+        _jarvisOverlay.value = overlay
+        when (overlay) {
+            JarvisOverlay.HEALTH -> refreshHealthSnapshot()
+            JarvisOverlay.TERMINAL -> browseSandboxDir(_sandboxCwd.value)
+            else -> Unit
+        }
+    }
+
+    fun closeJarvisOverlay() {
+        _jarvisOverlay.value = JarvisOverlay.NONE
+        refreshDailyBrief()
+    }
+
+    fun refreshDailyBrief() {
+        viewModelScope.launch {
+            runCatching { _dailyBrief.value = repo.buildDailyBrief() }
+        }
+    }
+
+    fun refreshHealthSnapshot() {
+        viewModelScope.launch {
+            refreshHardware()
+            runCatching { _healthSnapshot.value = repo.buildHealthSnapshot() }
+        }
+    }
+
+    fun saveJarvisMemory(category: String, key: String, value: String, source: String = "owner entry") {
+        viewModelScope.launch {
+            repo.saveJarvisMemory(category, key, value, source)
+            emitToast("Saved memory '$key'.")
+        }
+    }
+
+    fun deleteJarvisMemory(id: Long) {
+        viewModelScope.launch { repo.deleteJarvisMemory(id) }
+    }
+
+    fun wipeJarvisMemories() {
+        viewModelScope.launch {
+            repo.wipeJarvisMemories()
+            emitToast("All Jarvis personal memories wiped.")
+        }
+    }
+
+    fun saveCuriosityAnswer(question: CuriosityQuestion, answer: String) {
+        saveJarvisMemory(question.category.name, question.memoryKey, answer, source = "curiosity prompt (confirmed)")
+    }
+
+    fun skipCuriosityQuestion(key: String) {
+        viewModelScope.launch { repo.skipCuriosityQuestion(key) }
+    }
+
+    fun addReminder(title: String) {
+        viewModelScope.launch {
+            repo.addReminder(title)
+            refreshDailyBrief()
+            emitToast("Reminder saved.")
+        }
+    }
+
+    fun toggleReminder(id: Long, done: Boolean) {
+        viewModelScope.launch {
+            repo.toggleReminder(id, done)
+            refreshDailyBrief()
+        }
+    }
+
+    fun deleteReminder(id: Long) {
+        viewModelScope.launch {
+            repo.deleteReminder(id)
+            refreshDailyBrief()
+        }
+    }
+
+    fun browseSandboxDir(relativePath: String) {
+        _sandboxCwd.value = relativePath
+        _sandboxEntries.value = repo.listSandboxDir(relativePath)
+    }
+
+    fun runTerminalCommand(command: String) {
+        viewModelScope.launch {
+            val res = repo.runTerminalCommand(command, _sandboxCwd.value)
+            browseSandboxDir(_sandboxCwd.value)
+            if (res.status == "BLOCKED_APPROVAL") {
+                emitToast("Command blocked — queued in APPROVALS.")
+            }
+        }
+    }
+
+    fun clearTerminalLogs() {
+        viewModelScope.launch { repo.clearTerminalLogs() }
+    }
+
+    fun runReflectionNow() {
+        viewModelScope.launch {
+            val res = repo.runReflectionCycle("MANUAL")
+            emitToast("Self-report saved (${res.newProposals.size} proposal(s)).")
+        }
+    }
+
+    fun setReflectionSchedule(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setReflectionSchedule(enabled)
+            emitToast(if (enabled) "Nightly reflection scheduled (charging)." else "Nightly reflection disabled.")
+        }
+    }
+
+    fun testSkill(skill: SkillEntity) {
+        viewModelScope.launch {
+            val details = repo.testSkill(skill)
+            emitToast(details.lines().firstOrNull() ?: "Skill test complete.")
+        }
+    }
+
+    fun proposeSkillEdit(skill: SkillEntity, note: String) {
+        viewModelScope.launch {
+            val p = repo.proposeSkillEdit(skill, note)
+            emitToast("Drafted proposal: ${p.title}")
+        }
+    }
+
+    fun approveSkillProposal(proposal: SkillProposalEntity) {
+        viewModelScope.launch {
+            repo.approveSkillProposal(proposal)
+                .onSuccess { emitToast(it) }
+                .onFailure { emitToast("Blocked: ${it.message}") }
+        }
+    }
+
+    fun rejectSkillProposal(proposal: SkillProposalEntity) {
+        viewModelScope.launch {
+            repo.rejectSkillProposal(proposal)
+            emitToast("Rejected proposal (remembered so it won't repeat).")
+        }
+    }
+
+    fun rollbackSkill(skill: SkillEntity) {
+        viewModelScope.launch {
+            repo.rollbackSkill(skill)
+                .onSuccess { emitToast(it) }
+                .onFailure { emitToast(it.message ?: "Rollback unavailable.") }
+        }
+    }
+
+    fun getVoiceStatus(): VoiceCapabilityStatus = repo.getVoiceStatus()
+
+    fun toggleTtsMute() {
+        viewModelScope.launch {
+            val next = !userPrefs.value.ttsMuted
+            repo.setTtsMuted(next)
+            emitToast(if (next) "Jarvis TTS muted." else "Jarvis TTS unmuted.")
+        }
+    }
+
+    fun triggerPushToTalk() {
+        repo.jarvis.voice.startPushToTalk(
+            onResult = { spoken ->
+                emitToast("Heard: $spoken")
+                submitCommand(spoken)
+            },
+            onError = { err -> emitToast(err) },
+        )
+    }
+
+    fun clearScratchCache() {
+        viewModelScope.launch {
+            val removed = repo.runMaintenanceClearScratch()
+            refreshHealthSnapshot()
+            emitToast("Cleared $removed temporary scratch file(s).")
         }
     }
 

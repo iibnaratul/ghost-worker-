@@ -380,4 +380,53 @@ class GhostWorkerCoreTest {
             ).allowed
         )
     }
+
+    @Test
+    fun `compute error mapper surfaces code -13 stage and safe reload guidance`() {
+        val (en, bn) = com.example.core.ai.LlamaNativeBridge.describeGenError(
+            code = com.example.core.ai.LlamaNativeBridge.ERR_COMPUTE_FAILED.toInt(),
+            contextLength = 1024,
+            lastPhase = "PREFILL",
+            handle = 1L,
+            lastErr = "process_ubatch: failed to compute graph, compute status: 1",
+        )
+        assertEquals(-13L, com.example.core.ai.LlamaNativeBridge.ERR_COMPUTE_FAILED)
+        assertTrue(en.contains("code=-13"))
+        assertTrue(en.contains("PREFILL"))
+        assertTrue(en.contains("flash_attn=OFF"))
+        assertTrue(en.contains("process_ubatch"))
+        assertTrue(bn.contains("-13"))
+    }
+
+    @Test
+    fun `build info parser extracts tag arch backend and arm cpu feature flags`() {
+        val raw = "TAG=v1.2.0|COMMIT=abc1234|DATE=2026-12-16|ARCH=armv8.2-a+dotprod|BACKEND=CPU|LOAD_CFG=CPU(ngl=0) fa=OFF ctx=1024 b/ub=32/32|FUSED=no runtime toggle|SYSINFO=CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | DOTPROD = 1 | I8MM = 0 | SVE = 0"
+        val info = com.example.core.ai.LlamaNativeBridge.parseBuildInfo(raw)
+        assertEquals("v1.2.0", info.tag)
+        assertEquals("abc1234", info.commit)
+        assertEquals("armv8.2-a+dotprod", info.arch)
+        assertEquals("CPU", info.backend)
+        assertTrue(info.cpuFeaturesSummary().contains("NEON=1"))
+        assertTrue(info.cpuFeaturesSummary().contains("DOTPROD=1"))
+        assertTrue(info.cpuFeaturesSummary().contains("SVE=0"))
+    }
+
+    @Test
+    fun `diagnostic config defaults to conservative safe CPU baseline and parses LAST_ERR`() {
+        val cfg = com.example.domain.model.LlamaDiagnosticConfig()
+        assertEquals(com.example.domain.model.FlashAttnMode.DISABLED, cfg.flashAttnMode)
+        assertEquals(32, cfg.batchSize)
+        assertEquals(32, cfg.ubatchSize)
+        assertEquals(1024, cfg.contextLength)
+        assertEquals(0, cfg.gpuLayers)
+        assertEquals("f16/f16", cfg.kvCacheType)
+        assertTrue(cfg.shortLabel().contains("fa=OFF"))
+        assertTrue(cfg.shortLabel().contains("b/ub=32/32"))
+        assertTrue(cfg.shortLabel().contains("ngl=0"))
+
+        val stats = com.example.core.ai.LlamaNativeBridge.parseGenStats(
+            "PHASE=PREFILL|TOKENS=0|EMITS=0|ELAPSED_MS=210|TTFT_MS=-1|LAST_AGO_MS=210|TMPL=raw-completion|SAMPLER=greedy(temp=0.0,pen=off)|STOPS=151645|LAST_ERR=graph_compute_async failed with error 1"
+        )
+        assertEquals("graph_compute_async failed with error 1", stats.lastError)
+    }
 }

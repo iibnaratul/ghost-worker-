@@ -31,6 +31,7 @@ object LlamaNativeBridge {
     const val ERR_MMAP_FAILED = -10L
     const val ERR_CORRUPT_GGUF = -11L
     const val ERR_ABORTED = -12L
+    const val ERR_COMPUTE_FAILED = -13L
     const val ERR_NO_LLAMA_SOURCES = -100L
 
     data class GenStats(
@@ -43,7 +44,52 @@ object LlamaNativeBridge {
         val templateMode: String = "none",
         val samplerSummary: String = "none",
         val stopIdsSummary: String = "none",
+        val lastError: String = "",
     )
+
+    data class BuildInfo(
+        val tag: String = "unknown",
+        val commit: String = "unknown",
+        val date: String = "unknown",
+        val arch: String = "unknown",
+        val backend: String = "unknown",
+        val loadCfg: String = "none",
+        val fusedNote: String = "no runtime toggle",
+        val sysInfo: String = "",
+    ) {
+        fun cpuFeaturesSummary(): String {
+            if (sysInfo.isBlank()) return "unavailable"
+            val keys = listOf("NEON", "ARM_FMA", "FP16_VA", "DOTPROD", "I8MM", "SVE", "MATMUL_INT8", "SME", "BF16")
+            val found = keys.mapNotNull { k ->
+                val regex = Regex("""\b$k\s*=\s*([01])""")
+                val m = regex.find(sysInfo)
+                if (m != null) "$k=${m.groupValues[1]}" else null
+            }
+            return if (found.isNotEmpty()) found.joinToString(" ") else sysInfo.take(140)
+        }
+    }
+
+    fun parseBuildInfo(raw: String): BuildInfo {
+        if (raw.isBlank()) return BuildInfo()
+        val sysMarker = "|SYSINFO="
+        val sysIdx = raw.indexOf(sysMarker)
+        val headerPart = if (sysIdx >= 0) raw.substring(0, sysIdx) else raw
+        val sysInfoPart = if (sysIdx >= 0) raw.substring(sysIdx + sysMarker.length) else ""
+        val map = headerPart.split('|').mapNotNull { part ->
+            val idx = part.indexOf('=')
+            if (idx > 0) part.substring(0, idx) to part.substring(idx + 1) else null
+        }.toMap()
+        return BuildInfo(
+            tag = map["TAG"] ?: "unknown",
+            commit = map["COMMIT"] ?: "unknown",
+            date = map["DATE"] ?: "unknown",
+            arch = map["ARCH"] ?: "unknown",
+            backend = map["BACKEND"] ?: "unknown",
+            loadCfg = map["LOAD_CFG"] ?: "none",
+            fusedNote = map["FUSED"] ?: "no runtime toggle",
+            sysInfo = if (sysIdx >= 0) sysInfoPart else (map["SYSINFO"] ?: ""),
+        )
+    }
 
     fun parseGenStats(raw: String): GenStats {
         if (raw.isBlank()) return GenStats()
@@ -61,7 +107,36 @@ object LlamaNativeBridge {
             templateMode = map["TMPL"] ?: "none",
             samplerSummary = map["SAMPLER"] ?: "none",
             stopIdsSummary = map["STOPS"] ?: "none",
+            lastError = map["LAST_ERR"] ?: "",
         )
+    }
+
+    /** Bilingual fail-fast description for negative return codes from [nativeGenerateStreamEx]. */
+    fun describeGenError(code: Int, contextLength: Int, lastPhase: String, handle: Long, lastErr: String): Pair<String, String> {
+        val detail = lastErr.takeIf { it.isNotBlank() }?.let { " [$it]" } ?: ""
+        return when (code) {
+            ERR_COMPUTE_FAILED.toInt() ->
+                "Compute graph failed immediately (stage=$lastPhase, code=-13)$detail. Try RELOAD WITH CONFIG (flash_attn=OFF, b/ub=32/32, thr=2 or 1)." to
+                    "গ্রাফ কম্পিউট ব্যর্থ হয়েছে (ধাপ=$lastPhase, কোড=-13)। flash_attn=OFF, b/ub=32/32 দিয়ে RELOAD করুন।"
+            -3 ->
+                "Prompt exceeded context window ($contextLength tokens, stage=$lastPhase, code=-3)." to
+                    "প্রম্পট কনটেক্সট সীমা ($contextLength টোকেন) অতিক্রম করেছে (কোড=-3)।"
+            -2 ->
+                "Out of memory initializing sampler or batch (code=-2)." to
+                    "স্যাম্পলার বা ব্যাচ তৈরিতে মেমোরি শেষ (OOM, কোড=-2)।"
+            -4 ->
+                "Tokenization or llama_process failed (stage=$lastPhase, code=-4)$detail. See native log below." to
+                    "টোকেনাইজ বা প্রসেস ব্যর্থ হয়েছে (ধাপ=$lastPhase, কোড=-4)।"
+            -5 ->
+                "Missing JNI TokenCallback method (code=-5)." to
+                    "JNI কলব্যাক মেথড পাওয়া যায়নি (কোড=-5)।"
+            -6 ->
+                "Invalid native session handle ($handle, code=-6). Reload model." to
+                    "অবৈধ নেটিভ সেশন হ্যান্ডেল ($handle, কোড=-6)। পুনরায় লোড করুন।"
+            else ->
+                "Inference failed (native code $code, stage=$lastPhase)$detail. See native log below." to
+                    "ইনফারেন্স ব্যর্থ হয়েছে (কোড $code, ধাপ=$lastPhase)। নিচের লগ দেখুন।"
+        }
     }
 
     data class LoadErrorInfo(
@@ -142,7 +217,7 @@ object LlamaNativeBridge {
                 val hex = "0x${java.lang.Long.toHexString(code)}"
                 LoadErrorInfo(
                     ModelRuntimeStatus.ERROR,
-                    "Unexpected native return code=$code ($hex). Expected positive session ID or error -1..-11; verify native binary matches app version.",
+                    "Unexpected native return code=$code ($hex). Expected positive session ID or error -1..-13; verify native binary matches app version.",
                     "অপ্রত্যাশিত নেটিভ কোড=$code ($hex)। নিচের llama.cpp লগ পরীক্ষা করুন।",
                 )
             }
@@ -154,6 +229,16 @@ object LlamaNativeBridge {
         modelPath: String,
         contextLength: Int,
         threads: Int,
+    ): Long
+
+    external fun nativeLoadModelEx(
+        fd: Int,
+        modelPath: String,
+        contextLength: Int,
+        threads: Int,
+        batchSize: Int,
+        ubatchSize: Int,
+        flashAttnMode: Int,
     ): Long
 
     external fun nativeGenerateStream(
@@ -186,6 +271,8 @@ object LlamaNativeBridge {
     external fun nativeGetLastLoadMode(): String
 
     external fun nativeGetLlamaVersion(): String
+
+    external fun nativeGetBuildInfo(): String
 
     external fun nativeGetGenStats(handle: Long): String
 }

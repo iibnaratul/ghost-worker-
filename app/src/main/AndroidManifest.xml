@@ -5,6 +5,12 @@
     <!-- Notifications for WorkManager background scan progress and workflow alerts -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Normal install-time permission for Clock alarm intent (no runtime prompt) -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+    <!-- Dangerous runtime permission requested ONLY when user taps Push-to-Talk mic -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!--
         All Files Access (ZArchiver-style native shared storage browsing & indexing).
         Personal/sideloaded build: Google Play restricts MANAGE_EXTERNAL_STORAGE to
@@ -14,6 +20,15 @@
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
+
+    <!-- Play-compliant visibility for open_app tool and honest Termux detection (no QUERY_ALL_PACKAGES) -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <package android:name="com.termux" />
+    </queries>
 
     <!--
         Deliberately NO INTERNET permission: GHOST//WORKER operates strictly offline.

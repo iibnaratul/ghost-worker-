@@ -346,6 +346,12 @@ class SafFileScanner(private val context: Context) {
         val totalStorage = dataStat?.totalBytes ?: 0L
         val freeStorage = dataStat?.availableBytes ?: 0L
         val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
+        val abis = Build.SUPPORTED_ABIS.joinToString(",")
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { Build.SOC_MODEL }.getOrDefault("").orEmpty()
+        } else {
+            ""
+        }
         return DeviceHardwareSnapshot(
             totalRamBytes = memInfo.totalMem,
             availableRamBytes = memInfo.availMem,
@@ -354,6 +360,9 @@ class SafFileScanner(private val context: Context) {
             freeStorageBytes = freeStorage,
             cpuAbi = abi,
             coreCount = Runtime.getRuntime().availableProcessors(),
+            socModel = soc,
+            hardware = Build.HARDWARE.orEmpty(),
+            supportedAbis = abis,
         )
     }
 

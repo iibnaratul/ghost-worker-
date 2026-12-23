@@ -19,11 +19,17 @@
 #include "llama.h"
 #endif
 
+#ifndef GHOST_LLAMA_REF
+#define GHOST_LLAMA_REF "unknown"
+#endif
 #ifndef GHOST_LLAMA_COMMIT
 #define GHOST_LLAMA_COMMIT "unknown"
 #endif
 #ifndef GHOST_LLAMA_DATE
 #define GHOST_LLAMA_DATE "unknown"
+#endif
+#ifndef GHOST_ARM_ARCH
+#define GHOST_ARM_ARCH "unknown"
 #endif
 
 #define LOG_TAG "GhostLlamaJNI"
@@ -46,7 +52,8 @@
 //   -9   : Unsupported tensor type
 //   -10  : mmap failure (even after non-mmap fallback)
 //   -11  : Invalid or corrupted GGUF data
-//   -12  : Generation aborted/cancelled (user cancel or 30s TTFT watchdog)
+//   -12  : Generation aborted/cancelled (user cancel or watchdog)
+//   -13  : Backend graph/ubatch compute error (fail-fast abort, e.g. ggml error 1)
 //   -100 : Compiled without llama.cpp sources (GHOST_HAS_LLAMA=0)
 namespace {
 
@@ -85,8 +92,13 @@ struct GhostSession {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
     uint32_t n_ctx = 1024;
+    uint32_t n_batch = 32;
+    uint32_t n_ubatch = 32;
+    int32_t n_threads = 4;
+    int32_t flash_attn_mode = 0; // 0=DISABLED, -1=AUTO, 1=ENABLED
 #endif
     std::string load_mode = "unknown";
+    std::string load_cfg_summary = "none";
     std::mutex meta_mutex;
     std::string chat_template_mode = "none";
     std::string sampler_summary = "none";
@@ -101,11 +113,16 @@ struct GhostSession {
     std::mutex mutex;
 };
 
+// Fail-fast latch tripped inside ghost_llama_log_cb on ggml backend/ubatch compute errors
+// so llama_process aborts immediately (<1s) instead of waiting for the 30s TTFT watchdog.
+std::atomic<bool> g_compute_error_latched{false};
+
 #if GHOST_HAS_LLAMA
 bool ghost_abort_cb(void* data) {
-    if (!data) return false;
+    if (!data) return g_compute_error_latched.load(std::memory_order_relaxed);
     auto* session = static_cast<GhostSession*>(data);
-    return session->cancel_requested.load(std::memory_order_relaxed);
+    return session->cancel_requested.load(std::memory_order_relaxed) ||
+           g_compute_error_latched.load(std::memory_order_relaxed);
 }
 #endif
 
@@ -116,6 +133,8 @@ std::atomic<int64_t> g_next_session_id{1};
 std::mutex g_log_mutex;
 std::deque<std::string> g_log_ring;
 std::string g_last_load_mode;
+std::string g_last_load_cfg;
+std::string g_last_compute_error;
 
 void clear_log_ring() {
     std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -265,6 +284,37 @@ std::string get_last_load_mode() {
     return g_last_load_mode;
 }
 
+void set_last_load_cfg(const std::string& cfg) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_last_load_cfg = cfg;
+}
+
+std::string get_last_load_cfg() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    return g_last_load_cfg;
+}
+
+void set_last_compute_error(const std::string& err) {
+    std::string cleaned = err;
+    for (char& c : cleaned) {
+        if (c == '\n' || c == '\r' || c == '|') c = ' ';
+    }
+    if (cleaned.size() > 180) cleaned.resize(180);
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_last_compute_error = cleaned;
+}
+
+std::string get_last_compute_error() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    return g_last_compute_error;
+}
+
+const char* flash_attn_label(int32_t mode) {
+    if (mode == 1) return "ON";
+    if (mode == -1) return "AUTO";
+    return "OFF";
+}
+
 GhostSession* find_session(jlong handle) {
     if (handle <= 0) return nullptr;
     std::lock_guard<std::mutex> lock(g_sessions_mutex);
@@ -356,6 +406,16 @@ void ghost_llama_log_cb(enum ggml_log_level level, const char* text, void* /* us
     }
     __android_log_print(prio, LOG_TAG, "%s", text);
     push_log_line(tag, text);
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        const std::string lower = to_lower_copy(text);
+        if (lower.find("failed to compute graph") != std::string::npos ||
+            lower.find("graph_compute_async failed") != std::string::npos ||
+            lower.find("ggml_backend_sched_graph_compute") != std::string::npos ||
+            lower.find("process_ubatch: failed") != std::string::npos) {
+            set_last_compute_error(text);
+            g_compute_error_latched.store(true, std::memory_order_relaxed);
+        }
+    }
 }
 
 std::atomic<bool> g_logger_installed{false};
@@ -508,17 +568,21 @@ size_t utf8_complete_prefix_len(const std::string& s, size_t max_len) {
 
 extern "C" {
 
-JNIEXPORT jlong JNICALL
-Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
+static jlong run_load_model(
         JNIEnv* env,
-        jobject /* thiz */,
         jint fd,
         jstring modelPath,
         jint contextLength,
-        jint threads) {
+        jint threads,
+        jint batchSize,
+        jint ubatchSize,
+        jint flashAttnMode) {
 #if GHOST_HAS_LLAMA
     clear_log_ring();
     set_last_load_mode("");
+    set_last_load_cfg("");
+    set_last_compute_error("");
+    g_compute_error_latched.store(false);
     ensure_llama_ready();
 
     const char* path_chars = modelPath ? env->GetStringUTFChars(modelPath, nullptr) : nullptr;
@@ -547,9 +611,26 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
     }
     std::fclose(probe);
 
-    push_log_line("INFO", ("Loading " + target_path + " via llama.cpp " GHOST_LLAMA_COMMIT).c_str());
+    const uint32_t safe_ctx = static_cast<uint32_t>(contextLength >= 256 ? contextLength : 1024);
+    const int32_t safe_threads = static_cast<int32_t>(threads >= 1 ? (threads > 8 ? 8 : threads) : 4);
+    uint32_t safe_batch = static_cast<uint32_t>(batchSize >= 8 ? batchSize : 32);
+    if (safe_batch > safe_ctx) safe_batch = safe_ctx;
+    uint32_t safe_ubatch = static_cast<uint32_t>(ubatchSize >= 8 ? ubatchSize : 32);
+    if (safe_ubatch > safe_batch) safe_ubatch = safe_batch;
+    const int32_t safe_fa = (flashAttnMode == 1 || flashAttnMode == -1) ? flashAttnMode : 0;
+
+    push_log_line("INFO", ("BUILD ref=" GHOST_LLAMA_REF " commit=" GHOST_LLAMA_COMMIT " (" GHOST_LLAMA_DATE ") arch=" GHOST_ARM_ARCH " backend=CPU(ngl=0)"));
+    const char* sys_info = llama_print_system_info();
+    if (sys_info && sys_info[0] != '\0') {
+        push_log_line("INFO", (std::string("SYSINFO ") + sys_info).c_str());
+    }
+    push_log_line("INFO", ("Loading " + target_path + " fa=" + flash_attn_label(safe_fa) +
+        " ctx=" + std::to_string(safe_ctx) + " b=" + std::to_string(safe_batch) +
+        " ub=" + std::to_string(safe_ubatch) + " thr=" + std::to_string(safe_threads) +
+        " kv=f16/f16 ngl=0").c_str());
 
     llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0; // Explicit CPU-only backend (zero GPU/Vulkan/OpenCL offload).
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     std::string active_mode = "mmap";
     llama_model* model = llama_model_load_from_file(target_path.c_str(), mparams);
@@ -571,21 +652,26 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
         }
     }
 
-    uint32_t safe_ctx = static_cast<uint32_t>(contextLength >= 256 ? contextLength : 1024);
-    int32_t safe_threads = static_cast<int32_t>(threads >= 1 ? (threads > 8 ? 8 : threads) : 4);
-    uint32_t safe_batch = safe_ctx < 256u ? safe_ctx : 256u;
-    uint32_t safe_ubatch = safe_batch < 128u ? safe_batch : 128u;
-
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = safe_ctx;
     cparams.n_batch = safe_batch;
     cparams.n_ubatch = safe_ubatch;
     cparams.n_threads = safe_threads;
     cparams.n_threads_batch = safe_threads;
+    cparams.type_k = GGML_TYPE_F16;
+    cparams.type_v = GGML_TYPE_F16;
+    cparams.offload_kqv = false;
+    cparams.op_offload = false;
+    cparams.flash_attn_type =
+        (safe_fa == 1) ? LLAMA_FLASH_ATTN_TYPE_ENABLED :
+        (safe_fa == -1) ? LLAMA_FLASH_ATTN_TYPE_AUTO :
+        LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
     llama_context* ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
-        push_log_line("ERR", ("llama_init_from_model failed (ctx=" + std::to_string(safe_ctx) + ", batch=" + std::to_string(safe_batch) + ")").c_str());
+        push_log_line("ERR", ("llama_init_from_model failed (ctx=" + std::to_string(safe_ctx) +
+            ", b=" + std::to_string(safe_batch) + ", ub=" + std::to_string(safe_ubatch) +
+            ", fa=" + flash_attn_label(safe_fa) + ")").c_str());
         llama_model_free(model);
         return -2L;
     }
@@ -600,26 +686,63 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
     session->model = model;
     session->ctx = ctx;
     session->n_ctx = safe_ctx;
+    session->n_batch = safe_batch;
+    session->n_ubatch = safe_ubatch;
+    session->n_threads = safe_threads;
+    session->flash_attn_mode = safe_fa;
     session->load_mode = active_mode;
 
-    // Register cooperative abort callback so nativeCancel interrupts even prefill inside llama_process().
+    std::string cfg_summary = std::string("CPU(ngl=0) fa=") + flash_attn_label(safe_fa) +
+        " ctx=" + std::to_string(safe_ctx) +
+        " b/ub=" + std::to_string(safe_batch) + "/" + std::to_string(safe_ubatch) +
+        " thr=" + std::to_string(safe_threads) +
+        " kv=f16/f16 mode=" + active_mode;
+    session->load_cfg_summary = cfg_summary;
+
+    // Register cooperative abort callback so both cancel AND latched compute errors abort immediately.
     llama_set_abort_callback(ctx, ghost_abort_cb, session);
 
     set_last_load_mode(active_mode);
+    set_last_load_cfg(cfg_summary);
     int64_t handle_id = register_session(session);
     const char* has_tmpl = llama_model_chat_template(model, nullptr);
     std::string ok_msg = "Loaded GGUF session id=" + std::to_string(handle_id) +
-        " mode=" + active_mode + " ctx=" + std::to_string(safe_ctx) +
-        " batch=" + std::to_string(safe_batch) + " threads=" + std::to_string(safe_threads) +
-        " chat_tmpl=" + std::string(has_tmpl ? "present" : "missing");
+        " " + cfg_summary + " chat_tmpl=" + std::string(has_tmpl ? "present" : "missing");
     LOGI("%s", ok_msg.c_str());
     push_log_line("INFO", ok_msg.c_str());
     return static_cast<jlong>(handle_id);
 #else
     (void) env; (void) fd; (void) modelPath; (void) contextLength; (void) threads;
+    (void) batchSize; (void) ubatchSize; (void) flashAttnMode;
     LOGE("Compiled without LLAMA_CPP_DIR; nativeLoadModel unavailable.");
     return -100L;
 #endif
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jint fd,
+        jstring modelPath,
+        jint contextLength,
+        jint threads) {
+    // Safe conservative defaults: batch=32, ubatch=32, flash_attn=DISABLED (0).
+    return run_load_model(env, fd, modelPath, contextLength, threads, 32, 32, 0);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModelEx(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jint fd,
+        jstring modelPath,
+        jint contextLength,
+        jint threads,
+        jint batchSize,
+        jint ubatchSize,
+        jint flashAttnMode) {
+    return run_load_model(env, fd, modelPath, contextLength, threads, batchSize, ubatchSize, flashAttnMode);
 }
 
 static jint run_generate_stream(
@@ -639,6 +762,8 @@ static jint run_generate_stream(
     if (!session->model || !session->ctx) return -6;
 
     session->cancel_requested.store(false);
+    g_compute_error_latched.store(false);
+    set_last_compute_error("");
     session->gen_tokens.store(0);
     session->gen_jni_emits.store(0);
     session->gen_ttft_ms.store(-1);
@@ -764,13 +889,24 @@ static jint run_generate_stream(
     }
 
     const uint32_t max_batch_u = llama_n_batch(session->ctx);
-    const int32_t max_batch = (max_batch_u > 0) ? static_cast<int32_t>(max_batch_u) : 256;
-    log_stage(t_start, "INFO", "PREFILL_START tokens=" + std::to_string(n_tokens) + " max_batch=" + std::to_string(max_batch));
+    const int32_t max_batch = (max_batch_u > 0) ? static_cast<int32_t>(max_batch_u) : static_cast<int32_t>(session->n_batch);
+    log_stage(t_start, "INFO", "PREFILL_START tokens=" + std::to_string(n_tokens) +
+        " b/ub=" + std::to_string(max_batch) + "/" + std::to_string(session->n_ubatch) +
+        " fa=" + flash_attn_label(session->flash_attn_mode) +
+        " thr=" + std::to_string(session->n_threads) +
+        " ctx=" + std::to_string(session->n_ctx));
 
     llama_pos cur_pos = 0;
     int32_t last_logits_idx = -1;
     int32_t prefill_chunks = 0;
     for (int32_t offset = 0; offset < n_tokens; offset += max_batch) {
+        if (g_compute_error_latched.load()) {
+            log_stage(t_start, "ERR", "COMPUTE_FAILED latched before prefill chunk=" + std::to_string(prefill_chunks) +
+                " detail=" + get_last_compute_error());
+            llama_batch_ext_free(batch);
+            session->gen_phase.store(PHASE_IDLE);
+            return -13;
+        }
         if (session->cancel_requested.load()) {
             log_stage(t_start, "WARN", "CANCELLED during prefill before chunk " + std::to_string(prefill_chunks));
             llama_batch_ext_free(batch);
@@ -801,6 +937,15 @@ static jint run_generate_stream(
         prefill_chunks++;
 
         int32_t rc = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+        if (g_compute_error_latched.load()) {
+            log_stage(t_start, "ERR", "COMPUTE_FAILED stage=prefill chunk=" + std::to_string(prefill_chunks) +
+                " tokens=" + std::to_string(n_tokens) + " b/ub=" + std::to_string(max_batch) + "/" +
+                std::to_string(session->n_ubatch) + " rc=" + std::to_string(rc) +
+                " detail=" + get_last_compute_error());
+            llama_batch_ext_free(batch);
+            session->gen_phase.store(PHASE_IDLE);
+            return -13;
+        }
         if (session->cancel_requested.load()) {
             log_stage(t_start, "WARN", "ABORTED inside llama_process prefill chunk=" + std::to_string(prefill_chunks));
             llama_batch_ext_free(batch);
@@ -808,10 +953,14 @@ static jint run_generate_stream(
             return -12;
         }
         if (rc != 0) {
-            log_stage(t_start, "ERR", "PREFILL failed chunk=" + std::to_string(prefill_chunks) + " rc=" + std::to_string(rc));
+            std::string err_msg = "PREFILL failed chunk=" + std::to_string(prefill_chunks) +
+                " tokens=" + std::to_string(n_tokens) + " b/ub=" + std::to_string(max_batch) + "/" +
+                std::to_string(session->n_ubatch) + " rc=" + std::to_string(rc);
+            set_last_compute_error(err_msg);
+            log_stage(t_start, "ERR", err_msg);
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_IDLE);
-            return -4;
+            return (rc == -1 || rc == 1) ? -13 : -4;
         }
     }
     if (last_logits_idx < 0) {
@@ -947,6 +1096,15 @@ static jint run_generate_stream(
         sample_idx = next_idx;
 
         int32_t rc = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+        if (g_compute_error_latched.load()) {
+            log_stage(t_start, "ERR", "COMPUTE_FAILED stage=decode step=" + std::to_string(i) +
+                " sampled=" + std::to_string(generated) + " rc=" + std::to_string(rc) +
+                " detail=" + get_last_compute_error());
+            llama_sampler_free(smpl);
+            llama_batch_ext_free(batch);
+            session->gen_phase.store(PHASE_IDLE);
+            return -13;
+        }
         if (session->cancel_requested.load()) {
             log_stage(t_start, "WARN", "ABORTED inside llama_process decode after sampled=" + std::to_string(generated));
             llama_sampler_free(smpl);
@@ -955,11 +1113,13 @@ static jint run_generate_stream(
             return -12;
         }
         if (rc != 0) {
-            log_stage(t_start, "ERR", "DECODE failed on step=" + std::to_string(i) + " rc=" + std::to_string(rc));
+            std::string err_msg = "DECODE failed step=" + std::to_string(i) + " rc=" + std::to_string(rc);
+            set_last_compute_error(err_msg);
+            log_stage(t_start, "ERR", err_msg);
             llama_sampler_free(smpl);
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_IDLE);
-            return -4;
+            return (rc == -1 || rc == 1) ? -13 : -4;
         }
     }
 
@@ -1069,7 +1229,7 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGetLastLoadMode(JNIEnv* env, jo
 JNIEXPORT jstring JNICALL
 Java_com_example_core_ai_LlamaNativeBridge_nativeGetLlamaVersion(JNIEnv* env, jobject /* thiz */) {
 #if GHOST_HAS_LLAMA
-    std::string ver = std::string("llama.cpp ") + GHOST_LLAMA_COMMIT + " (" + GHOST_LLAMA_DATE + ")";
+    std::string ver = std::string("llama.cpp ") + GHOST_LLAMA_REF + " (" + GHOST_LLAMA_COMMIT + ", " + GHOST_LLAMA_DATE + ")";
     return env->NewStringUTF(ver.c_str());
 #else
     return env->NewStringUTF("llama.cpp not bundled (GHOST_HAS_LLAMA=0)");
@@ -1077,10 +1237,33 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGetLlamaVersion(JNIEnv* env, jo
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_example_core_ai_LlamaNativeBridge_nativeGetBuildInfo(JNIEnv* env, jobject /* thiz */) {
+#if GHOST_HAS_LLAMA
+    std::string sys = llama_print_system_info();
+    for (char& c : sys) {
+        if (c == '\n' || c == '\r' || c == '|') c = ' ';
+    }
+    if (sys.size() > 260) sys.resize(260);
+    std::string out = sanitize_mutf8(
+        std::string("TAG=") + GHOST_LLAMA_REF +
+        "|COMMIT=" + GHOST_LLAMA_COMMIT +
+        "|DATE=" + GHOST_LLAMA_DATE +
+        "|ARCH=" + GHOST_ARM_ARCH +
+        "|BACKEND=CPU" +
+        "|LOAD_CFG=" + get_last_load_cfg() +
+        "|FUSED=no runtime toggle in llama.cpp C API; CPU-only" +
+        "|SYSINFO=" + sys);
+    return env->NewStringUTF(out.c_str());
+#else
+    return env->NewStringUTF("TAG=none|COMMIT=none|DATE=none|ARCH=none|BACKEND=NONE|LOAD_CFG=none|FUSED=n/a|SYSINFO=GHOST_HAS_LLAMA=0");
+#endif
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_example_core_ai_LlamaNativeBridge_nativeGetGenStats(JNIEnv* env, jobject /* thiz */, jlong handle) {
     GhostSession* session = find_session(handle);
     if (!session) {
-        return env->NewStringUTF("PHASE=IDLE|TOKENS=0|EMITS=0|ELAPSED_MS=0|TTFT_MS=-1|LAST_AGO_MS=0|TMPL=none|SAMPLER=none|STOPS=none");
+        return env->NewStringUTF("PHASE=IDLE|TOKENS=0|EMITS=0|ELAPSED_MS=0|TTFT_MS=-1|LAST_AGO_MS=0|TMPL=none|SAMPLER=none|STOPS=none|LAST_ERR=");
     }
     const int64_t now = now_ms();
     const int64_t start = session->gen_start_ms.load();
@@ -1103,7 +1286,8 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGetGenStats(JNIEnv* env, jobjec
         "|LAST_AGO_MS=" + std::to_string(last_ago) +
         "|TMPL=" + tmpl +
         "|SAMPLER=" + sampler +
-        "|STOPS=" + stops);
+        "|STOPS=" + stops +
+        "|LAST_ERR=" + get_last_compute_error());
     return env->NewStringUTF(out.c_str());
 }
 

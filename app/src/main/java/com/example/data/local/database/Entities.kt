@@ -152,11 +152,122 @@ data class MemoryNoteEntity(
 @Entity(tableName = "command_messages")
 data class CommandMessageEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
-    val role: String, // "USER", "PLANNER", "SYSTEM", "LLM"
+    val role: String, // "USER", "PLANNER", "SYSTEM", "LLM", "DETERMINISTIC"
     val title: String? = null,
     val body: String,
     val toolsUsed: String? = null,
     val permissionLevel: String? = null,
     val pendingOpsCount: Int = 0,
     val timestamp: Long = System.currentTimeMillis(),
+    val truthLabel: String? = null,
+    val engineLabel: String? = null,
+    val sourceCitation: String? = null,
+    val tokenCount: Int = 0,
+)
+
+@Entity(
+    tableName = "jarvis_memories",
+    indices = [
+        Index(value = ["category"]),
+        Index(value = ["memoryKey"]),
+    ]
+)
+data class JarvisMemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val category: String, // FACT, PREFERENCE, PROJECT, PERSON, DIARY, LESSON
+    val memoryKey: String,
+    val value: String,
+    val source: String,
+    val truthLabel: String = "MEMORY",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "jarvis_skills",
+    indices = [Index(value = ["slug"], unique = true)]
+)
+data class SkillEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val slug: String,
+    val name: String,
+    val description: String,
+    val permissionLevel: String,
+    val toolsCsv: String,
+    val scriptContent: String,
+    val testSpecJson: String,
+    val version: Int = 1,
+    val enabled: Boolean = true,
+    val lastTestPassed: Boolean? = null,
+    val lastTestSummary: String? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "jarvis_skill_versions",
+    indices = [Index(value = ["skillId"])]
+)
+data class SkillVersionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val skillId: Long,
+    val version: Int,
+    val scriptContent: String,
+    val testSpecJson: String,
+    val diffText: String,
+    val testSummary: String,
+    val appliedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "jarvis_skill_proposals",
+    indices = [Index(value = ["status"]), Index(value = ["signatureHash"])]
+)
+data class SkillProposalEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val lane: String, // LANE_A or LANE_B
+    val targetSlug: String,
+    val title: String,
+    val reason: String,
+    val diffText: String,
+    val proposedScript: String,
+    val proposedTestJson: String,
+    val expectedBenefit: String,
+    val testPassed: Boolean,
+    val testOutput: String,
+    val status: String = "PENDING", // PENDING, APPROVED, REJECTED, ROLLED_BACK
+    val signatureHash: String,
+    val createdAt: Long = System.currentTimeMillis(),
+    val resolvedAt: Long? = null,
+)
+
+@Entity(tableName = "jarvis_self_reports")
+data class SelfReportEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val triggerSource: String, // MANUAL, WORKMANAGER
+    val observedSummary: String,
+    val reflectionsText: String,
+    val proposalsCreated: Int = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "jarvis_terminal_logs")
+data class TerminalLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val command: String,
+    val cwd: String,
+    val exitCode: Int,
+    val status: String, // OK, BLOCKED_APPROVAL, ERROR, TIMEOUT
+    val output: String,
+    val permissionLevel: String,
+    val timestamp: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "jarvis_reminders")
+data class ReminderEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val dueAt: Long? = null,
+    val sourceCommand: String? = null,
+    val done: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
 )

@@ -24,7 +24,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.common.Formatters
 import com.example.data.local.database.CommandMessageEntity
+import com.example.domain.model.CuriosityQuestion
 import com.example.domain.model.ModelRuntimeState
 import com.example.domain.model.ModelRuntimeStatus
 import com.example.ui.theme.DotMatrixDivider
@@ -67,12 +71,14 @@ import com.example.ui.theme.SignalRedDim
 import com.example.ui.theme.SurfacePanel
 
 private val QUICK_COMMANDS = listOf(
-    "Organize my Downloads folder.",
+    "Battery status",
+    "Daily brief",
+    "Torch on",
+    "Torch off",
     "Find all duplicate images.",
+    "What do you remember about me?",
+    "Organize my Downloads folder.",
     "Summarize every PDF in my Documents folder.",
-    "Create a report of my largest files.",
-    "Prepare a folder structure for a new project.",
-    "Find documents containing cybersecurity.",
 )
 
 @Composable
@@ -87,6 +93,12 @@ fun BrainScreen(
     onSubmitCommand: (String) -> Unit,
     onClearCommands: () -> Unit,
     onOpenApprovals: () -> Unit,
+    curiosityQuestion: CuriosityQuestion? = null,
+    onSaveCuriosity: (CuriosityQuestion, String) -> Unit = { _, _ -> },
+    onSkipCuriosity: (String) -> Unit = {},
+    ttsMuted: Boolean = true,
+    onToggleTtsMute: () -> Unit = {},
+    onPushToTalk: () -> Unit = {},
 ) {
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -215,6 +227,60 @@ fun BrainScreen(
                 }
             }
 
+            // Gentle one-at-a-time Curiosity prompt (confirmed before saving to memory)
+            curiosityQuestion?.let { q ->
+                item {
+                    var answer by remember(q.memoryKey) { mutableStateOf("") }
+                    GhostPanel(borderColor = SignalCyan, padding = 12.dp) {
+                        SectionHeader(title = "CURIOSITY (OPTIONAL)", meta = "CONFIRM TO SAVE")
+                        Spacer(Modifier.height(4.dp))
+                        Text(q.promptEn, style = MaterialTheme.typography.bodySmall, color = GlyphWhite)
+                        Text(q.promptBn, style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                        if (q.quickOptions.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                q.quickOptions.forEach { opt ->
+                                    GhostChipButton(
+                                        label = opt,
+                                        selected = answer == opt,
+                                        onClick = { onSaveCuriosity(q, opt) },
+                                    )
+                                }
+                            }
+                        } else {
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = answer,
+                                onValueChange = { answer = it },
+                                placeholder = { Text("Type answer (optional)", style = MaterialTheme.typography.labelSmall, color = GlyphDim) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (q.quickOptions.isEmpty()) {
+                                GhostActionButton(
+                                    label = "SAVE TO MEMORY",
+                                    enabled = answer.isNotBlank(),
+                                    primary = true,
+                                    onClick = { onSaveCuriosity(q, answer.trim()) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            GhostActionButton(
+                                label = "SKIP",
+                                onClick = { onSkipCuriosity(q.memoryKey) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
             if (commands.isEmpty()) {
                 item {
                     GhostPanel {
@@ -255,13 +321,40 @@ fun BrainScreen(
                             Text(Formatters.shortTime(msg.timestamp), style = MaterialTheme.typography.labelSmall, color = GlyphDim)
                         }
                         Spacer(Modifier.height(6.dp))
+                        if (!isUser && (!msg.truthLabel.isNullOrBlank() || !msg.engineLabel.isNullOrBlank())) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                msg.truthLabel?.let { truth ->
+                                    val tColor = when (truth) {
+                                        "VERIFIED" -> SignalGreen
+                                        "MEMORY" -> SignalCyan
+                                        "INFERENCE", "GUESS" -> SignalAmber
+                                        else -> SignalRed
+                                    }
+                                    SignalBadge(text = truth, color = tColor, backgroundColor = SurfacePanel)
+                                }
+                                msg.engineLabel?.let { eng ->
+                                    Text(eng, style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                                }
+                                if (msg.tokenCount > 0) {
+                                    Text("${msg.tokenCount}T", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                        }
                         Text(
                             text = msg.body,
                             style = if (isUser) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
                             color = if (isUser) GlyphWhite else GlyphGrey,
                         )
+                        msg.sourceCitation?.takeIf { it.isNotBlank() }?.let { src ->
+                            Spacer(Modifier.height(4.dp))
+                            Text("SOURCE: $src", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                        }
                         msg.toolsUsed?.takeIf { it.isNotBlank() }?.let { tools ->
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(4.dp))
                             Text("TOOLS: $tools", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
                         }
                         if (msg.pendingOpsCount > 0) {
@@ -278,20 +371,34 @@ fun BrainScreen(
             }
         }
 
-        // Command Input Dock
+        // Command Input Dock (Text first; optional Push-to-Talk + TTS mute toggle)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(SurfacePanel)
                 .border(1.dp, HairlineBorder)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            IconButton(onClick = onToggleTtsMute, modifier = Modifier.testTag("brain_tts_mute")) {
+                Icon(
+                    imageVector = if (ttsMuted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                    contentDescription = if (ttsMuted) "Unmute Jarvis TTS" else "Mute Jarvis TTS",
+                    tint = if (ttsMuted) GlyphDim else SignalCyan,
+                )
+            }
+            IconButton(onClick = onPushToTalk, modifier = Modifier.testTag("brain_ptt_button")) {
+                Icon(
+                    imageVector = Icons.Outlined.Mic,
+                    contentDescription = "Push-to-talk (on-device STT if available)",
+                    tint = GlyphGrey,
+                )
+            }
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text("> Enter command (e.g. Find duplicate images)", style = MaterialTheme.typography.bodySmall, color = GlyphDim) },
+                placeholder = { Text("> EN / বাংলা / Banglish command...", style = MaterialTheme.typography.bodySmall, color = GlyphDim) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = GlyphWhite,

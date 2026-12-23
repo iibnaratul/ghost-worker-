@@ -72,11 +72,15 @@ import com.example.ui.components.ActivityScreen
 import com.example.ui.components.BrainScreen
 import com.example.ui.components.DocumentViewerSheet
 import com.example.ui.components.FilesScreen
+import com.example.ui.components.HealthScreen
 import com.example.ui.components.HomeScreen
 import com.example.ui.components.MemoryScreen
 import com.example.ui.components.ModelSetupScreen
 import com.example.ui.components.OnboardingScreen
+import com.example.ui.components.SelfReportScreen
 import com.example.ui.components.SettingsScreen
+import com.example.ui.components.SkillsScreen
+import com.example.ui.components.TerminalScreen
 import com.example.ui.components.WorkflowsScreen
 import com.example.ui.theme.GlyphDim
 import com.example.ui.theme.GlyphGrey
@@ -119,6 +123,18 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     val docAnswer by viewModel.docAnswer.collectAsStateWithLifecycle()
     val showModelSetup by viewModel.showModelSetup.collectAsStateWithLifecycle()
     val isBusyDoc by viewModel.isBusyDoc.collectAsStateWithLifecycle()
+    val jarvisOverlay by viewModel.jarvisOverlay.collectAsStateWithLifecycle()
+    val dailyBrief by viewModel.dailyBrief.collectAsStateWithLifecycle()
+    val healthSnapshot by viewModel.healthSnapshot.collectAsStateWithLifecycle()
+    val jarvisMemories by viewModel.jarvisMemories.collectAsStateWithLifecycle()
+    val skills by viewModel.skills.collectAsStateWithLifecycle()
+    val skillProposals by viewModel.skillProposals.collectAsStateWithLifecycle()
+    val selfReports by viewModel.selfReports.collectAsStateWithLifecycle()
+    val terminalLogs by viewModel.terminalLogs.collectAsStateWithLifecycle()
+    val reminders by viewModel.reminders.collectAsStateWithLifecycle()
+    val sandboxEntries by viewModel.sandboxEntries.collectAsStateWithLifecycle()
+    val sandboxCwd by viewModel.sandboxCwd.collectAsStateWithLifecycle()
+    val curiosityQuestion by viewModel.curiosityQuestion.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -165,6 +181,9 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) viewModel.triggerPushToTalk()
+    }
 
     LaunchedEffect(userPrefs.onboardingCompleted) {
         if (userPrefs.onboardingCompleted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -202,6 +221,9 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
             onCopyInternal = { viewModel.copyModelToInternal() },
             onLoadModel = { viewModel.loadModel() },
             onUnloadModel = { viewModel.unloadModel() },
+            onUpdateDiagConfig = { viewModel.updateDiagnosticConfig(it) },
+            onReloadWithConfig = { viewModel.reloadModelWithConfig(it) },
+            onRunDecode1Test = { viewModel.runDecode1Test() },
             onRunRawTest = { viewModel.runRawCompletionTest() },
             onRunSmokeTest = { viewModel.runModelSmokeTest() },
             onRunBanglaTest = { viewModel.runBanglaTest() },
@@ -222,6 +244,65 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
             onClose = { viewModel.closeDocumentViewer() },
         )
         return
+    }
+
+    when (jarvisOverlay) {
+        JarvisOverlay.SKILLS -> {
+            SkillsScreen(
+                skills = skills,
+                proposals = skillProposals,
+                onTestSkill = { viewModel.testSkill(it) },
+                onProposeEdit = { s, note -> viewModel.proposeSkillEdit(s, note) },
+                onRollbackSkill = { viewModel.rollbackSkill(it) },
+                onApproveProposal = { viewModel.approveSkillProposal(it) },
+                onRejectProposal = { viewModel.rejectSkillProposal(it) },
+                onClose = { viewModel.closeJarvisOverlay() },
+            )
+            return
+        }
+        JarvisOverlay.TERMINAL -> {
+            TerminalScreen(
+                sandboxEntries = sandboxEntries,
+                currentCwd = sandboxCwd,
+                logs = terminalLogs,
+                onBrowseDir = { viewModel.browseSandboxDir(it) },
+                onRunCommand = { viewModel.runTerminalCommand(it) },
+                onClearLogs = { viewModel.clearTerminalLogs() },
+                onOpenApprovals = {
+                    viewModel.closeJarvisOverlay()
+                    viewModel.selectTab(GhostTab.ACTIVITY)
+                },
+                onClose = { viewModel.closeJarvisOverlay() },
+            )
+            return
+        }
+        JarvisOverlay.SELF_REPORT -> {
+            SelfReportScreen(
+                reports = selfReports,
+                reflectionScheduled = userPrefs.reflectionEnabled,
+                onToggleSchedule = { viewModel.setReflectionSchedule(it) },
+                onRunNow = { viewModel.runReflectionNow() },
+                onOpenSkills = { viewModel.openJarvisOverlay(JarvisOverlay.SKILLS) },
+                onClose = { viewModel.closeJarvisOverlay() },
+            )
+            return
+        }
+        JarvisOverlay.HEALTH -> {
+            HealthScreen(
+                snapshot = healthSnapshot,
+                voiceStatus = viewModel.getVoiceStatus(),
+                onRefresh = { viewModel.refreshHealthSnapshot() },
+                onClearScratch = { viewModel.clearScratchCache() },
+                onExportBackup = { exportBackupPicker.launch("ghostworker_backup.json") },
+                onOpenModelSetup = {
+                    viewModel.closeJarvisOverlay()
+                    viewModel.openModelSetup()
+                },
+                onClose = { viewModel.closeJarvisOverlay() },
+            )
+            return
+        }
+        JarvisOverlay.NONE -> Unit
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(OledBlack)) {
@@ -329,6 +410,11 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onPickFolder = { folderPicker.launch(null) },
                                     onNavigate = { viewModel.selectTab(it) },
                                     onQuickCommand = { viewModel.submitCommand(it) },
+                                    dailyBrief = dailyBrief,
+                                    onOpenSkills = { viewModel.openJarvisOverlay(JarvisOverlay.SKILLS) },
+                                    onOpenTerminal = { viewModel.openJarvisOverlay(JarvisOverlay.TERMINAL) },
+                                    onOpenSelfReport = { viewModel.openJarvisOverlay(JarvisOverlay.SELF_REPORT) },
+                                    onOpenHealth = { viewModel.openJarvisOverlay(JarvisOverlay.HEALTH) },
                                 )
 
                                 GhostTab.FILES -> FilesScreen(
@@ -371,6 +457,12 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onSubmitCommand = { viewModel.submitCommand(it) },
                                     onClearCommands = { viewModel.clearCommands() },
                                     onOpenApprovals = { viewModel.selectTab(GhostTab.ACTIVITY) },
+                                    curiosityQuestion = curiosityQuestion,
+                                    onSaveCuriosity = { q, ans -> viewModel.saveCuriosityAnswer(q, ans) },
+                                    onSkipCuriosity = { viewModel.skipCuriosityQuestion(it) },
+                                    ttsMuted = userPrefs.ttsMuted,
+                                    onToggleTtsMute = { viewModel.toggleTtsMute() },
+                                    onPushToTalk = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                                 )
 
                                 GhostTab.WORKFLOWS -> WorkflowsScreen(
@@ -391,6 +483,14 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onDeleteNote = { viewModel.deleteNote(it) },
                                     onExportBackup = { exportBackupPicker.launch("ghostworker_backup.json") },
                                     onImportBackup = { importBackupPicker.launch(arrayOf("application/json", "*/*")) },
+                                    jarvisMemories = jarvisMemories,
+                                    reminders = reminders,
+                                    onSaveJarvisMemory = { cat, key, value -> viewModel.saveJarvisMemory(cat, key, value) },
+                                    onDeleteJarvisMemory = { viewModel.deleteJarvisMemory(it) },
+                                    onWipeJarvisMemories = { viewModel.wipeJarvisMemories() },
+                                    onAddReminder = { viewModel.addReminder(it) },
+                                    onToggleReminder = { id, done -> viewModel.toggleReminder(id, done) },
+                                    onDeleteReminder = { viewModel.deleteReminder(it) },
                                 )
 
                                 GhostTab.ACTIVITY -> ActivityScreen(

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -17,11 +18,18 @@ data class GhostUserPrefs(
     val modelDisplayName: String? = null,
     val contextLength: Int = 1024,
     val threadCount: Int = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+    val batchSize: Int = 32,
+    val ubatchSize: Int = 32,
+    val flashAttnCode: Int = 0, // 0=DISABLED (safe default), -1=AUTO, 1=ENABLED
     val keepModelLoaded: Boolean = false,
     val watcherEnabled: Boolean = false,
     val scanIntervalMinutes: Int = 60,
     val strictApprovalMode: Boolean = true,
     val notificationsEnabled: Boolean = true,
+    val reflectionEnabled: Boolean = false,
+    val ttsMuted: Boolean = true,
+    val lastBackupAt: Long? = null,
+    val skippedCuriosityCsv: String = "",
 )
 
 class GhostPreferences(private val context: Context) {
@@ -31,11 +39,18 @@ class GhostPreferences(private val context: Context) {
         val MODEL_NAME = stringPreferencesKey("model_name")
         val CONTEXT_LENGTH = intPreferencesKey("context_length")
         val THREAD_COUNT = intPreferencesKey("thread_count")
+        val BATCH_SIZE = intPreferencesKey("diag_batch_size")
+        val UBATCH_SIZE = intPreferencesKey("diag_ubatch_size")
+        val FLASH_ATTN_CODE = intPreferencesKey("diag_flash_attn_code")
         val KEEP_MODEL_LOADED = booleanPreferencesKey("keep_model_loaded")
         val WATCHER_ENABLED = booleanPreferencesKey("watcher_enabled")
         val SCAN_INTERVAL_MIN = intPreferencesKey("scan_interval_min")
         val STRICT_APPROVAL = booleanPreferencesKey("strict_approval")
         val NOTIFICATIONS = booleanPreferencesKey("notifications_enabled")
+        val REFLECTION_ENABLED = booleanPreferencesKey("reflection_enabled")
+        val TTS_MUTED = booleanPreferencesKey("tts_muted")
+        val LAST_BACKUP_AT = longPreferencesKey("last_backup_at")
+        val SKIPPED_CURIOSITY_CSV = stringPreferencesKey("skipped_curiosity_csv")
     }
 
     val prefsFlow: Flow<GhostUserPrefs> = context.ghostDataStore.data.map { p ->
@@ -45,11 +60,18 @@ class GhostPreferences(private val context: Context) {
             modelDisplayName = p[Keys.MODEL_NAME],
             contextLength = p[Keys.CONTEXT_LENGTH] ?: 1024,
             threadCount = p[Keys.THREAD_COUNT] ?: Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+            batchSize = p[Keys.BATCH_SIZE] ?: 32,
+            ubatchSize = p[Keys.UBATCH_SIZE] ?: 32,
+            flashAttnCode = p[Keys.FLASH_ATTN_CODE] ?: 0,
             keepModelLoaded = p[Keys.KEEP_MODEL_LOADED] ?: false,
             watcherEnabled = p[Keys.WATCHER_ENABLED] ?: false,
             scanIntervalMinutes = p[Keys.SCAN_INTERVAL_MIN] ?: 60,
             strictApprovalMode = p[Keys.STRICT_APPROVAL] ?: true,
             notificationsEnabled = p[Keys.NOTIFICATIONS] ?: true,
+            reflectionEnabled = p[Keys.REFLECTION_ENABLED] ?: false,
+            ttsMuted = p[Keys.TTS_MUTED] ?: true,
+            lastBackupAt = p[Keys.LAST_BACKUP_AT],
+            skippedCuriosityCsv = p[Keys.SKIPPED_CURIOSITY_CSV] ?: "",
         )
     }
 
@@ -72,6 +94,26 @@ class GhostPreferences(private val context: Context) {
         }
     }
 
+    suspend fun setDiagnosticConfig(
+        contextLength: Int,
+        threadCount: Int,
+        batchSize: Int,
+        ubatchSize: Int,
+        flashAttnCode: Int,
+    ) {
+        val safeCtx = contextLength.coerceIn(512, 8192)
+        val safeBatch = batchSize.coerceIn(8, safeCtx)
+        val safeUbatch = ubatchSize.coerceIn(8, safeBatch)
+        val safeFa = if (flashAttnCode == 1 || flashAttnCode == -1) flashAttnCode else 0
+        context.ghostDataStore.edit {
+            it[Keys.CONTEXT_LENGTH] = safeCtx
+            it[Keys.THREAD_COUNT] = threadCount.coerceIn(1, 8)
+            it[Keys.BATCH_SIZE] = safeBatch
+            it[Keys.UBATCH_SIZE] = safeUbatch
+            it[Keys.FLASH_ATTN_CODE] = safeFa
+        }
+    }
+
     suspend fun setWatcherConfig(enabled: Boolean, intervalMinutes: Int) {
         context.ghostDataStore.edit {
             it[Keys.WATCHER_ENABLED] = enabled
@@ -83,6 +125,30 @@ class GhostPreferences(private val context: Context) {
         context.ghostDataStore.edit {
             it[Keys.STRICT_APPROVAL] = strictApproval
             it[Keys.NOTIFICATIONS] = notifications
+        }
+    }
+
+    suspend fun setReflectionEnabled(enabled: Boolean) {
+        context.ghostDataStore.edit { it[Keys.REFLECTION_ENABLED] = enabled }
+    }
+
+    suspend fun setTtsMuted(muted: Boolean) {
+        context.ghostDataStore.edit { it[Keys.TTS_MUTED] = muted }
+    }
+
+    suspend fun setLastBackupAt(timestamp: Long) {
+        context.ghostDataStore.edit { it[Keys.LAST_BACKUP_AT] = timestamp }
+    }
+
+    suspend fun markCuriositySkipped(key: String) {
+        context.ghostDataStore.edit { p ->
+            val current = (p[Keys.SKIPPED_CURIOSITY_CSV] ?: "")
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toMutableSet()
+            current.add(key)
+            p[Keys.SKIPPED_CURIOSITY_CSV] = current.joinToString(",")
         }
     }
 }
