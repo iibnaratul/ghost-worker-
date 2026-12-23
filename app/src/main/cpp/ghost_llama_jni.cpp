@@ -613,11 +613,11 @@ static jlong run_load_model(
 
     const uint32_t safe_ctx = static_cast<uint32_t>(contextLength >= 256 ? contextLength : 1024);
     const int32_t safe_threads = static_cast<int32_t>(threads >= 1 ? (threads > 8 ? 8 : threads) : 4);
-    uint32_t safe_batch = static_cast<uint32_t>(batchSize >= 8 ? batchSize : 32);
+    uint32_t safe_batch = static_cast<uint32_t>(batchSize >= 8 ? batchSize : 16);
     if (safe_batch > safe_ctx) safe_batch = safe_ctx;
-    uint32_t safe_ubatch = static_cast<uint32_t>(ubatchSize >= 8 ? ubatchSize : 32);
+    uint32_t safe_ubatch = static_cast<uint32_t>(ubatchSize >= 8 ? ubatchSize : 16);
     if (safe_ubatch > safe_batch) safe_ubatch = safe_batch;
-    const int32_t safe_fa = (flashAttnMode == 1 || flashAttnMode == -1) ? flashAttnMode : 0;
+    const int32_t safe_fa = (flashAttnMode == 1 || flashAttnMode == 0 || flashAttnMode == -1) ? flashAttnMode : -1;
 
     push_log_line("INFO", ("BUILD ref=" GHOST_LLAMA_REF " commit=" GHOST_LLAMA_COMMIT " (" GHOST_LLAMA_DATE ") arch=" GHOST_ARM_ARCH " backend=CPU(ngl=0)"));
     const char* sys_info = llama_print_system_info();
@@ -727,8 +727,8 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
         jstring modelPath,
         jint contextLength,
         jint threads) {
-    // Safe conservative defaults: batch=32, ubatch=32, flash_attn=DISABLED (0).
-    return run_load_model(env, fd, modelPath, contextLength, threads, 32, 32, 0);
+    // Proven Nothing Phone 3a defaults: batch=16, ubatch=16, flash_attn=AUTO (-1).
+    return run_load_model(env, fd, modelPath, contextLength, threads, 16, 16, -1);
 }
 
 JNIEXPORT jlong JNICALL
@@ -800,7 +800,7 @@ static jint run_generate_stream(
     const std::string sampler_desc = (safe_temp <= 0.001f)
         ? "greedy(temp=0.0,pen=off)"
         : ("top_k=" + std::to_string(safe_top_k) + ",top_p=" + std::to_string(safe_top_p).substr(0, 4) +
-           ",temp=" + std::to_string(safe_temp).substr(0, 4) + ",pen=off");
+           ",temp=" + std::to_string(safe_temp).substr(0, 4) + ",pen=1.10(64)");
 
     // Step 2: Tokenize and resolve explicit stop token IDs (EOS, EOT, <|im_end|>, <|endoftext|>, ...).
     session->gen_phase.store(PHASE_TOKENIZE);
@@ -985,6 +985,13 @@ static jint run_generate_stream(
     } else {
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(safe_top_k));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(safe_top_p, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+            llama_vocab_n_tokens(vocab),
+            64,
+            1.10f,
+            0.0f,
+            0.0f
+        ));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(safe_temp));
         llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     }

@@ -96,6 +96,11 @@ object DeterministicRouter {
         }
 
         // 6. Recall memory
+        if (containsAny(lower, "what is my name", "what's my name", "whats my name", "amar nam ki", "amar name ki") ||
+            containsAny(text, "আমার নাম কী", "আমার নাম কি")
+        ) {
+            return DeterministicRoute("recall_memory", "owner_name", matchedLanguage = lang)
+        }
         if (containsAny(lower, "what do you remember", "recall memory", "my preference", "know about me", "amar somporke") ||
             containsAny(text, "আমার সম্পর্কে কী জানো", "কী মনে আছে", "মেমোরি দেখাও")
         ) {
@@ -173,8 +178,8 @@ object DeterministicRouter {
             if (q.isNotBlank()) return DeterministicRoute("search_files", q, matchedLanguage = lang)
         }
 
-        // 15. Explicit sandbox terminal prefix
-        if (lower.startsWith("sh ") || lower.startsWith("term ") || lower in setOf("ls", "pwd", "env", "help")) {
+        // 15. Explicit sandbox terminal prefix (bare "help" is reserved for ChatRouter HELP)
+        if (lower.startsWith("sh ") || lower.startsWith("term ") || lower in setOf("ls", "pwd", "env")) {
             val cmd = if (lower.startsWith("sh ") || lower.startsWith("term ")) {
                 text.substringAfter(' ').trim()
             } else text
@@ -187,8 +192,15 @@ object DeterministicRouter {
     fun detectLanguage(text: String): String {
         if (text.any { it in '\u0980'..'\u09FF' }) return "bn"
         val lower = text.lowercase(Locale.US)
-        val banglishMarkers = listOf("koto", "kholo", "jalao", "bondho", "khujo", "amar", "mone", "rakho", "dao", "barao", "komao", "ajker")
-        if (banglishMarkers.any { lower.contains(it) }) return "banglish"
+        val banglishWords = setOf(
+            "koto", "kholo", "jalao", "bondho", "khujo", "khuje", "amar", "mone", "rakho",
+            "dao", "barao", "komao", "ajker", "khobor", "kemon", "acho", "achen", "valo",
+            "bhalo", "tumi", "tomar", "rajdhani", "koro", "korcho", "dhonnobad", "nam",
+            "paro", "korte", "apni", "obostha", "achi",
+        )
+        val tokens = lower.split(Regex("[^a-z0-9]+")).filter { it.isNotBlank() }
+        if (tokens.any { it in banglishWords }) return "banglish"
+        if (tokens.contains("ki") && tokens.any { it in setOf("er", "hocche", "korbo", "somporke", "tai", "na") }) return "banglish"
         return "en"
     }
 

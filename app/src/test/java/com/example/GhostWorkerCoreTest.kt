@@ -412,16 +412,17 @@ class GhostWorkerCoreTest {
     }
 
     @Test
-    fun `diagnostic config defaults to conservative safe CPU baseline and parses LAST_ERR`() {
+    fun `diagnostic config defaults to proven Nothing Phone 3a CPU baseline and parses LAST_ERR`() {
         val cfg = com.example.domain.model.LlamaDiagnosticConfig()
-        assertEquals(com.example.domain.model.FlashAttnMode.DISABLED, cfg.flashAttnMode)
-        assertEquals(32, cfg.batchSize)
-        assertEquals(32, cfg.ubatchSize)
+        assertEquals(com.example.domain.model.FlashAttnMode.AUTO, cfg.flashAttnMode)
+        assertEquals(16, cfg.batchSize)
+        assertEquals(16, cfg.ubatchSize)
+        assertEquals(4, cfg.threads)
         assertEquals(1024, cfg.contextLength)
         assertEquals(0, cfg.gpuLayers)
         assertEquals("f16/f16", cfg.kvCacheType)
-        assertTrue(cfg.shortLabel().contains("fa=OFF"))
-        assertTrue(cfg.shortLabel().contains("b/ub=32/32"))
+        assertTrue(cfg.shortLabel().contains("fa=AUTO"))
+        assertTrue(cfg.shortLabel().contains("b/ub=16/16"))
         assertTrue(cfg.shortLabel().contains("ngl=0"))
 
         val stats = com.example.core.ai.LlamaNativeBridge.parseGenStats(

@@ -1,11 +1,15 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,28 +18,30 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Send
-import androidx.compose.material.icons.automirrored.outlined.VolumeOff
-import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +53,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.common.Formatters
+import com.example.core.jarvis.ChatPromptBuilder
+import com.example.core.jarvis.ChatRouteType
 import com.example.data.local.database.CommandMessageEntity
 import com.example.domain.model.CuriosityQuestion
 import com.example.domain.model.ModelRuntimeState
@@ -71,20 +79,22 @@ import com.example.ui.theme.SignalRedDim
 import com.example.ui.theme.SurfacePanel
 
 private val QUICK_COMMANDS = listOf(
+    "hi",
+    "ki khobor?",
     "Battery status",
-    "Daily brief",
     "Torch on",
-    "Torch off",
+    "Daily brief",
     "Find all duplicate images.",
     "What do you remember about me?",
-    "Organize my Downloads folder.",
-    "Summarize every PDF in my Documents folder.",
+    "Help",
 )
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun BrainScreen(
     modelState: ModelRuntimeState,
     commands: List<CommandMessageEntity>,
+    streamingMessage: CommandMessageEntity? = null,
     onPickModel: () -> Unit,
     onOpenModelSetup: () -> Unit,
     onLoadModel: () -> Unit,
@@ -93,6 +103,7 @@ fun BrainScreen(
     onSubmitCommand: (String) -> Unit,
     onClearCommands: () -> Unit,
     onOpenApprovals: () -> Unit,
+    onReportWrongRoute: (String, CommandMessageEntity, ChatRouteType) -> Unit = { _, _, _ -> },
     curiosityQuestion: CuriosityQuestion? = null,
     onSaveCuriosity: (CuriosityQuestion, String) -> Unit = { _, _ -> },
     onSkipCuriosity: (String) -> Unit = {},
@@ -101,11 +112,24 @@ fun BrainScreen(
     onPushToTalk: () -> Unit = {},
 ) {
     var input by remember { mutableStateOf("") }
+    var wrongRouteTarget by remember { mutableStateOf<Pair<String, CommandMessageEntity>?>(null) }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(commands.size) {
-        if (commands.isNotEmpty()) {
-            listState.animateScrollToItem(commands.size)
+    val isGenerating = modelState.status == ModelRuntimeStatus.GENERATING || streamingMessage != null
+    val ctxUsedTokens by remember(commands) {
+        derivedStateOf {
+            commands
+                .filter { it.role == "USER" || it.role == "CHAT" || it.role == "MEMORY" }
+                .takeLast(ChatPromptBuilder.MAX_HISTORY_MESSAGES)
+                .sumOf { ChatPromptBuilder.estimateTokens(it.body.take(240)) } +
+                ChatPromptBuilder.estimateTokens(ChatPromptBuilder.BASE_SYSTEM_PROMPT)
+        }
+    }
+
+    LaunchedEffect(commands.size, streamingMessage?.body?.length) {
+        val totalItems = commands.size + if (streamingMessage != null) 1 else 0
+        if (totalItems > 0) {
+            listState.animateScrollToItem(totalItems + 2)
         }
     }
 
@@ -120,6 +144,7 @@ fun BrainScreen(
             item {
                 val border = when (modelState.status) {
                     ModelRuntimeStatus.READY_LOADED -> SignalGreen
+                    ModelRuntimeStatus.GENERATING -> SignalCyan
                     ModelRuntimeStatus.READY_UNLOADED -> SignalCyan
                     ModelRuntimeStatus.MISSING_NATIVE_LIB -> SignalAmber
                     else -> SignalRed
@@ -159,7 +184,7 @@ fun BrainScreen(
                     modelState.headerInfo?.takeIf { it.isValid }?.let { h ->
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "GGUF v${h.version} · ${h.architecture.ifBlank { "arch?" }} · ${h.quantization.ifBlank { "?" }} · ${h.tensorCount} tensors · ${Formatters.bytes(h.fileSizeBytes)}",
+                            text = "GGUF v${h.version} · ${h.architecture.ifBlank { "arch?" }} · ${h.quantization.ifBlank { "?" }} · ${modelState.diagConfig.flashAttnMode.label} ${modelState.diagConfig.batchSize}/${modelState.diagConfig.ubatchSize} · ${Formatters.bytes(h.fileSizeBytes)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = SignalCyan,
                         )
@@ -182,21 +207,21 @@ fun BrainScreen(
                                 label = "CANCEL",
                                 onClick = onCancelInference,
                                 destructive = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).testTag("brain_cancel_model"),
                             )
                             else -> GhostActionButton(
                                 label = "LOAD MODEL",
                                 onClick = onLoadModel,
                                 enabled = modelState.headerInfo?.isValid == true && modelState.nativeLibraryLoaded,
                                 primary = modelState.nativeLibraryLoaded && modelState.headerInfo?.isValid == true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).testTag("brain_load_model"),
                             )
                         }
                     }
                 }
             }
 
-            // Command Header + Clear
+            // Chat & Command Header + Context Token Budget + New Chat
             item {
                 DotMatrixDivider()
                 Spacer(Modifier.height(6.dp))
@@ -205,10 +230,20 @@ fun BrainScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SectionHeader(title = "COMMAND PLANNER", modifier = Modifier.weight(1f), meta = "STRUCTURED TOOLS")
+                    SectionHeader(
+                        title = "CHAT & COMMANDS",
+                        modifier = Modifier.weight(1f),
+                        meta = "CTX ~$ctxUsedTokens/${modelState.contextLength}T",
+                    )
                     if (commands.isNotEmpty()) {
-                        IconButton(onClick = onClearCommands) {
-                            Icon(Icons.Outlined.DeleteSweep, contentDescription = "Clear terminal history", tint = GlyphGrey, modifier = Modifier.size(18.dp))
+                        GhostChipButton(
+                            label = "NEW CHAT",
+                            selected = false,
+                            onClick = onClearCommands,
+                            modifier = Modifier.testTag("brain_new_chat"),
+                        )
+                        IconButton(onClick = onClearCommands, modifier = Modifier.testTag("brain_clear_history")) {
+                            Icon(Icons.Outlined.DeleteSweep, contentDescription = "Clear chat history", tint = GlyphGrey, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -281,97 +316,178 @@ fun BrainScreen(
                 }
             }
 
-            if (commands.isEmpty()) {
+            if (commands.isEmpty() && streamingMessage == null) {
                 item {
                     GhostPanel {
                         Text(
-                            text = "TERMINAL READY. Issue a natural-language task below. The deterministic planner parses your intent into structured tool calls, validates permissions with Guardian, and queues any file mutations into APPROVALS.",
+                            text = "READY. Say \"hi\", \"ki khobor?\", or ask anything in EN / বাংলা / Banglish for streaming local chat. Explicit commands (torch, battery, reminders, duplicates) execute instantly without the LLM. Long-press any reply to report a wrong route.",
                             style = MaterialTheme.typography.bodySmall,
                             color = GlyphGrey,
                         )
                     }
                 }
             } else {
-                items(commands, key = { it.id }) { msg ->
+                itemsIndexed(commands, key = { _, m -> m.id }) { idx, msg ->
                     val isUser = msg.role == "USER"
-                    GhostPanel(
-                        borderColor = if (isUser) GlyphWhite else HairlineBorder,
-                        backgroundColor = if (isUser) SurfacePanel else OledBlack,
-                        padding = 12.dp,
-                    ) {
+                    val routeChip = when (msg.role) {
+                        "PLANNER" -> "DETERMINISTIC"
+                        else -> msg.role
+                    }
+                    val routeColor = when (routeChip) {
+                        "CHAT" -> SignalCyan
+                        "MEMORY" -> SignalGreen
+                        "CLARIFY" -> SignalAmber
+                        "HELP" -> GlyphGrey
+                        else -> GlyphWhite
+                    }
+                    val prevUserPrompt = if (!isUser) {
+                        commands.take(idx).lastOrNull { it.role == "USER" }?.body.orEmpty()
+                    } else ""
+                    val hasMemoryUsed = msg.sourceCitation?.startsWith("memory used:") == true
+
+                    val cardModifier = if (!isUser) {
+                        Modifier.combinedClickable(
+                            onClick = {},
+                            onLongClick = { wrongRouteTarget = prevUserPrompt to msg },
+                        ).testTag("brain_reply_${msg.id}")
+                    } else {
+                        Modifier
+                    }
+
+                    Box(modifier = cardModifier) {
+                        GhostPanel(
+                            borderColor = if (isUser) GlyphWhite else HairlineBorder,
+                            backgroundColor = if (isUser) SurfacePanel else OledBlack,
+                            padding = 12.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = if (isUser) "USER" else (msg.title ?: routeChip),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (isUser) GlyphWhite else routeColor,
+                                    )
+                                    if (!isUser) {
+                                        SignalBadge(text = routeChip, color = routeColor, backgroundColor = SurfacePanel)
+                                    }
+                                    msg.permissionLevel?.takeIf { !isUser && it != "L0" }?.let { lvl ->
+                                        SignalBadge(
+                                            text = lvl,
+                                            color = if (lvl == "L4") SignalRed else SignalAmber,
+                                            backgroundColor = SurfacePanel,
+                                        )
+                                    }
+                                }
+                                Text(Formatters.shortTime(msg.timestamp), style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            if (!isUser && (!msg.truthLabel.isNullOrBlank() || !msg.engineLabel.isNullOrBlank())) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    msg.truthLabel?.let { truth ->
+                                        val tColor = when (truth) {
+                                            "VERIFIED" -> SignalGreen
+                                            "MEMORY" -> SignalCyan
+                                            "INFERENCE", "GUESS" -> SignalAmber
+                                            else -> SignalRed
+                                        }
+                                        SignalBadge(text = truth, color = tColor, backgroundColor = SurfacePanel)
+                                    }
+                                    if (hasMemoryUsed) {
+                                        SignalBadge(text = "MEMORY USED", color = SignalCyan, backgroundColor = SurfacePanel)
+                                    }
+                                    msg.engineLabel?.let { eng ->
+                                        Text(eng, style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                                    }
+                                    if (msg.tokenCount > 0) {
+                                        Text("~${msg.tokenCount}T", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                            }
+                            Text(
+                                text = msg.body,
+                                style = if (isUser) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+                                color = if (isUser) GlyphWhite else GlyphGrey,
+                            )
+                            msg.sourceCitation?.takeIf { it.isNotBlank() }?.let { src ->
+                                Spacer(Modifier.height(4.dp))
+                                Text("SOURCE: $src", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                            }
+                            msg.toolsUsed?.takeIf { it.isNotBlank() && it != "chat_stream" && it != "model_not_loaded" }?.let { tools ->
+                                Spacer(Modifier.height(4.dp))
+                                Text("TOOLS: $tools", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                            }
+                            if (!isUser && msg.toolsUsed == "model_not_loaded") {
+                                Spacer(Modifier.height(8.dp))
+                                val canDirectLoad = modelState.headerInfo?.isValid == true && modelState.nativeLibraryLoaded
+                                GhostActionButton(
+                                    label = if (canDirectLoad) "LOAD MODEL NOW" else "INSTALL / SETUP MODEL",
+                                    onClick = if (canDirectLoad) onLoadModel else onOpenModelSetup,
+                                    primary = true,
+                                    modifier = Modifier.fillMaxWidth().testTag("brain_chat_load_cta"),
+                                )
+                            }
+                            if (msg.pendingOpsCount > 0) {
+                                Spacer(Modifier.height(8.dp))
+                                GhostActionButton(
+                                    label = "REVIEW ${msg.pendingOpsCount} APPROVAL(S) →",
+                                    onClick = onOpenApprovals,
+                                    primary = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Live token-by-token streaming assistant bubble
+            streamingMessage?.let { live ->
+                item(key = "streaming_live_bubble") {
+                    GhostPanel(borderColor = SignalCyan, backgroundColor = OledBlack, padding = 12.dp) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = if (isUser) "USER // PROMPT" else (msg.title ?: msg.role),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (isUser) GlyphWhite else SignalCyan,
-                                )
-                                msg.permissionLevel?.let { lvl ->
-                                    SignalBadge(
-                                        text = lvl,
-                                        color = if (lvl == "L4") SignalRed else if (lvl == "L3" || lvl == "L2") SignalAmber else SignalGreen,
-                                        backgroundColor = SurfacePanel,
-                                    )
-                                }
+                                Text("JARVIS // CHAT", style = MaterialTheme.typography.labelLarge, color = SignalCyan)
+                                SignalBadge(text = "CHAT", color = SignalCyan, backgroundColor = SurfacePanel)
+                                SignalBadge(text = "INFERENCE", color = SignalAmber, backgroundColor = SurfacePanel)
                             }
-                            Text(Formatters.shortTime(msg.timestamp), style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                            Text("${modelState.genTokenCount}T", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
                         }
                         Spacer(Modifier.height(6.dp))
-                        if (!isUser && (!msg.truthLabel.isNullOrBlank() || !msg.engineLabel.isNullOrBlank())) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                msg.truthLabel?.let { truth ->
-                                    val tColor = when (truth) {
-                                        "VERIFIED" -> SignalGreen
-                                        "MEMORY" -> SignalCyan
-                                        "INFERENCE", "GUESS" -> SignalAmber
-                                        else -> SignalRed
-                                    }
-                                    SignalBadge(text = truth, color = tColor, backgroundColor = SurfacePanel)
-                                }
-                                msg.engineLabel?.let { eng ->
-                                    Text(eng, style = MaterialTheme.typography.labelSmall, color = GlyphDim)
-                                }
-                                if (msg.tokenCount > 0) {
-                                    Text("${msg.tokenCount}T", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                        }
                         Text(
-                            text = msg.body,
-                            style = if (isUser) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
-                            color = if (isUser) GlyphWhite else GlyphGrey,
+                            text = if (live.body.isNotBlank()) "${live.body}▍" else "Thinking (${modelState.genPhase})...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GlyphWhite,
+                            modifier = Modifier.testTag("brain_streaming_body"),
                         )
-                        msg.sourceCitation?.takeIf { it.isNotBlank() }?.let { src ->
+                        live.sourceCitation?.takeIf { it.isNotBlank() }?.let { src ->
                             Spacer(Modifier.height(4.dp))
-                            Text("SOURCE: $src", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                            Text("SOURCE: $src · CTX ~${live.tokenCount}T", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
                         }
-                        msg.toolsUsed?.takeIf { it.isNotBlank() }?.let { tools ->
-                            Spacer(Modifier.height(4.dp))
-                            Text("TOOLS: $tools", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
-                        }
-                        if (msg.pendingOpsCount > 0) {
-                            Spacer(Modifier.height(8.dp))
-                            GhostActionButton(
-                                label = "REVIEW ${msg.pendingOpsCount} APPROVAL(S) →",
-                                onClick = onOpenApprovals,
-                                primary = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                        Spacer(Modifier.height(8.dp))
+                        GhostActionButton(
+                            label = "CANCEL STREAM",
+                            onClick = onCancelInference,
+                            destructive = true,
+                            modifier = Modifier.fillMaxWidth().testTag("brain_stream_cancel"),
+                        )
                     }
                 }
             }
         }
 
-        // Command Input Dock (Text first; optional Push-to-Talk + TTS mute toggle)
+        // Command / Chat Input Dock
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -398,7 +514,7 @@ fun BrainScreen(
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text("> EN / বাংলা / Banglish command...", style = MaterialTheme.typography.bodySmall, color = GlyphDim) },
+                placeholder = { Text("> EN / বাংলা / Banglish chat or cmd...", style = MaterialTheme.typography.bodySmall, color = GlyphDim) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = GlyphWhite,
@@ -409,30 +525,94 @@ fun BrainScreen(
                 ),
                 modifier = Modifier.weight(1f).testTag("brain_command_input"),
             )
+            val actionEnabled = input.isNotBlank() || isGenerating
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .background(if (input.isNotBlank()) GlyphWhite else SurfacePanel, RoundedCornerShape(2.dp))
-                    .border(1.dp, if (input.isNotBlank()) GlyphWhite else HairlineBorder, RoundedCornerShape(2.dp)),
+                    .background(
+                        when {
+                            isGenerating -> SignalRed
+                            input.isNotBlank() -> GlyphWhite
+                            else -> SurfacePanel
+                        },
+                        RoundedCornerShape(2.dp),
+                    )
+                    .border(
+                        1.dp,
+                        when {
+                            isGenerating -> SignalRed
+                            input.isNotBlank() -> GlyphWhite
+                            else -> HairlineBorder
+                        },
+                        RoundedCornerShape(2.dp),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 IconButton(
                     onClick = {
-                        if (input.isNotBlank()) {
+                        if (isGenerating) {
+                            onCancelInference()
+                        } else if (input.isNotBlank()) {
                             onSubmitCommand(input.trim())
                             input = ""
                         }
                     },
-                    enabled = input.isNotBlank(),
+                    enabled = actionEnabled,
                     modifier = Modifier.testTag("brain_send_button"),
                 ) {
                     Icon(
-                        imageVector = if (modelState.status == ModelRuntimeStatus.GENERATING) Icons.Outlined.Cancel else Icons.Outlined.Send,
-                        contentDescription = stringResource(R.string.cd_send_command),
-                        tint = if (input.isNotBlank()) OledBlack else GlyphDim,
+                        imageVector = if (isGenerating) Icons.Outlined.Cancel else Icons.Outlined.Send,
+                        contentDescription = if (isGenerating) "Cancel generation" else stringResource(R.string.cd_send_command),
+                        tint = if (actionEnabled) OledBlack else GlyphDim,
                     )
                 }
             }
         }
+    }
+
+    // Long-press "Wrong route" correction dialog
+    wrongRouteTarget?.let { (userPrompt, targetMsg) ->
+        AlertDialog(
+            onDismissRequest = { wrongRouteTarget = null },
+            containerColor = SurfacePanel,
+            title = {
+                Text("WRONG ROUTE?", style = MaterialTheme.typography.titleSmall, color = GlyphWhite)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Prompt: \"${userPrompt.ifBlank { "(unknown)" }.take(80)}\"\nRouted as: ${if (targetMsg.role == "PLANNER") "DETERMINISTIC" else targetMsg.role}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GlyphGrey,
+                    )
+                    Text(
+                        text = "Pick the route it should have taken. Saved as a Lesson so Reflection can propose an approval-gated router fix.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GlyphDim,
+                    )
+                    listOf(
+                        ChatRouteType.CHAT,
+                        ChatRouteType.DETERMINISTIC,
+                        ChatRouteType.MEMORY,
+                        ChatRouteType.CLARIFY,
+                    ).forEach { expected ->
+                        GhostActionButton(
+                            label = "SHOULD BE ${expected.label}",
+                            onClick = {
+                                onReportWrongRoute(userPrompt, targetMsg, expected)
+                                wrongRouteTarget = null
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("wrong_route_${expected.label.lowercase()}"),
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { wrongRouteTarget = null }) {
+                    Text("CANCEL", color = GlyphGrey)
+                }
+            },
+        )
     }
 }

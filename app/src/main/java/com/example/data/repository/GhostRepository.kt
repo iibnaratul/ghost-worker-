@@ -36,6 +36,9 @@ import com.example.data.local.database.SkillProposalEntity
 import com.example.data.local.database.TerminalLogEntity
 import com.example.data.local.database.WorkflowEntity
 import com.example.data.local.database.WorkflowRunEntity
+import com.example.core.jarvis.ChatPromptBuilder
+import com.example.core.jarvis.ChatRouteType
+import com.example.core.jarvis.ChatRouter
 import com.example.core.jarvis.GhostReflectionWorker
 import com.example.core.jarvis.JarvisCoordinator
 import com.example.domain.model.DailyBrief
@@ -113,6 +116,9 @@ class GhostRepository(
 
     private val _nativeSortOrder = MutableStateFlow(FileSortOrder.NAME)
     val nativeSortOrder: StateFlow<FileSortOrder> = _nativeSortOrder.asStateFlow()
+
+    private val _streamingChatMessage = MutableStateFlow<CommandMessageEntity?>(null)
+    val streamingChatMessage: StateFlow<CommandMessageEntity?> = _streamingChatMessage.asStateFlow()
 
     val folders: Flow<List<AuthorizedFolderEntity>> = folderDao.observeAll()
     val files: Flow<List<IndexedFileEntity>> = fileDao.observeAll()
@@ -565,108 +571,324 @@ class GhostRepository(
             val allFiles = fileDao.getAll()
             val allDocs = documentDao.getAll()
             val dups = scanner.findDuplicateGroups(allFiles)
-
-            // 1. Deterministic Jarvis router first (EN + BN + Banglish, instant zero-LLM execution)
-            val detMsg = jarvis.tryDeterministicCommand(
-                rawCommand = text,
-                hardware = getHardwareSnapshot(),
-                modelState = llmProvider.state.value,
-                duplicateGroupCount = dups.size,
-                duplicateWastedBytes = dups.sumOf { it.totalWastedBytes },
-                fileCount = allFiles.size,
-            )
-            if (detMsg != null) {
-                commandDao.insert(detMsg)
-                logEvent(
-                    AgentPipelineStage.EXECUTE,
-                    LogSeverity.INFO,
-                    PermissionLevel.entries.firstOrNull { it.code == detMsg.permissionLevel } ?: PermissionLevel.L0_READ,
-                    "JARVIS",
-                    "Executed '${detMsg.title}' deterministically (${detMsg.truthLabel}).",
-                )
-                val muted = preferences.prefsFlow.first().ttsMuted
-                jarvis.voice.speak(detMsg.body, muted)
-                return@withContext
-            }
-
-            // 2. When local GGUF model is loaded, attempt strict allow-listed JSON intent routing
-            var effectiveCommand = text
-            var routerLabel = EngineType.DETERMINISTIC_PLANNER.label
-            var llmTokens = 0
+            val hardware = getHardwareSnapshot()
             val model = llmProvider.state.value
-            if (model.status == ModelRuntimeStatus.READY_LOADED) {
-                val sb = StringBuilder()
-                val intentPrompt = LlmIntentParser.buildIntentPrompt(text)
-                val genResult = runCatching {
-                    llmProvider.generateStream(intentPrompt, maxTokens = 96, temperature = 0.0f).collect { sb.append(it) }
+            val muted = preferences.prefsFlow.first().ttsMuted
+
+            // Confidence-ordered router: HELP -> MEMORY -> DETERMINISTIC -> CHAT -> CLARIFY
+            val decision = ChatRouter.classify(text)
+
+            when (decision.type) {
+                ChatRouteType.HELP -> {
+                    val help = planner.supportedCommandsHelp(decision.language)
+                    commandDao.insert(
+                        CommandMessageEntity(
+                            role = "HELP",
+                            title = help.title,
+                            body = help.body,
+                            toolsUsed = "help",
+                            permissionLevel = PermissionLevel.L0_READ.code,
+                            truthLabel = TruthLabel.VERIFIED.code,
+                            engineLabel = "CHAT ROUTER",
+                            sourceCitation = "built-in command guide",
+                        )
+                    )
+                    return@withContext
                 }
-                if (genResult.isSuccess) {
-                    llmTokens = llmProvider.state.value.genTokenCount
-                    val parsed = LlmIntentParser.parseAndValidate(sb.toString())
-                    if (parsed != null) {
-                        effectiveCommand = parsed.canonicalCommand
-                        routerLabel = "${EngineType.LOCAL_GGUF.label} → ${parsed.tool}"
+
+                ChatRouteType.CLARIFY -> {
+                    val clarify = decision.clarifyPrompt
+                        ?: "Could you clarify what you'd like me to do — search files, run a report, or chat?"
+                    commandDao.insert(
+                        CommandMessageEntity(
+                            role = "CLARIFY",
+                            title = "CLARIFY INTENT",
+                            body = clarify,
+                            toolsUsed = "clarify",
+                            permissionLevel = PermissionLevel.L0_READ.code,
+                            truthLabel = TruthLabel.DONT_KNOW.code,
+                            engineLabel = "CHAT ROUTER",
+                            sourceCitation = decision.reason,
+                        )
+                    )
+                    return@withContext
+                }
+
+                ChatRouteType.MEMORY -> {
+                    if (decision.memorySaveKey != null && decision.memorySaveValue != null) {
+                        saveJarvisMemory(
+                            category = decision.memorySaveCategory,
+                            key = decision.memorySaveKey,
+                            value = decision.memorySaveValue,
+                            source = "owner command",
+                        )
+                        val reply = when (decision.language) {
+                            "bn" -> "মনে রাখলাম — আপনার নাম ${decision.memorySaveValue}। (উৎস: আপনার নির্দেশ)"
+                            "banglish" -> "Mone rakhlam — tomar nam ${decision.memorySaveValue}. (source: owner command)"
+                            else -> "Got it — I'll remember your name is ${decision.memorySaveValue}. (source: owner command)"
+                        }
+                        commandDao.insert(
+                            CommandMessageEntity(
+                                role = "MEMORY",
+                                title = "MEMORY SAVED",
+                                body = reply,
+                                toolsUsed = "save_memory:${decision.memorySaveKey}",
+                                permissionLevel = PermissionLevel.L2_PROPOSE.code,
+                                truthLabel = TruthLabel.MEMORY.code,
+                                engineLabel = "LOCAL MEMORY",
+                                sourceCitation = "Room jarvis_memories · key=${decision.memorySaveKey}",
+                            )
+                        )
+                        jarvis.voice.speak(reply, muted)
+                        return@withContext
+                    }
+
+                    val detMsg = jarvis.tryDeterministicCommand(
+                        rawCommand = text,
+                        hardware = hardware,
+                        modelState = model,
+                        duplicateGroupCount = dups.size,
+                        duplicateWastedBytes = dups.sumOf { it.totalWastedBytes },
+                        fileCount = allFiles.size,
+                        overrideRoute = decision.deterministicRoute,
+                    )
+                    if (detMsg != null) {
+                        commandDao.insert(detMsg)
+                        logEvent(
+                            AgentPipelineStage.EXECUTE,
+                            LogSeverity.INFO,
+                            PermissionLevel.entries.firstOrNull { it.code == detMsg.permissionLevel } ?: PermissionLevel.L0_READ,
+                            "MEMORY",
+                            "Memory route '${detMsg.title}' (${detMsg.truthLabel}).",
+                        )
+                        jarvis.voice.speak(detMsg.body, muted)
+                        return@withContext
                     }
                 }
-            }
 
-            _pipelineStage.value = AgentPipelineStage.PLAN
-            val outcome = planner.planCommand(effectiveCommand, allFolders, allFiles, allDocs, dups)
+                ChatRouteType.DETERMINISTIC -> {
+                    val detMsg = decision.deterministicRoute?.let { route ->
+                        jarvis.tryDeterministicCommand(
+                            rawCommand = text,
+                            hardware = hardware,
+                            modelState = model,
+                            duplicateGroupCount = dups.size,
+                            duplicateWastedBytes = dups.sumOf { it.totalWastedBytes },
+                            fileCount = allFiles.size,
+                            overrideRoute = route,
+                        )
+                    }
+                    if (detMsg != null) {
+                        commandDao.insert(detMsg)
+                        logEvent(
+                            AgentPipelineStage.EXECUTE,
+                            LogSeverity.INFO,
+                            PermissionLevel.entries.firstOrNull { it.code == detMsg.permissionLevel } ?: PermissionLevel.L0_READ,
+                            "JARVIS",
+                            "Executed '${detMsg.title}' deterministically (${detMsg.truthLabel}).",
+                        )
+                        jarvis.voice.speak(detMsg.body, muted)
+                        return@withContext
+                    }
 
-            _pipelineStage.value = AgentPipelineStage.VERIFY
-            val strict = preferences.prefsFlow.first().strictApprovalMode
-            val allowManaged = AllFilesAccessHelper.hasAllFilesAccess()
-            val rootPrefix = AllFilesAccessHelper.sharedStorageRoot().absolutePath
-            val validatedOps = outcome.proposedOperations.filter { op ->
-                val verdict = GuardianSecurity.validateOperation(
-                    op = op,
-                    strictMode = strict,
-                    allowManagedFilePaths = allowManaged,
-                    allowedRootPrefix = rootPrefix,
-                )
-                if (!verdict.allowed) {
-                    logEvent(
-                        AgentPipelineStage.VERIFY,
-                        LogSeverity.SECURITY,
-                        verdict.level,
-                        "GUARDIAN",
-                        "Blocked unsafe proposal '${op.title}': ${verdict.reason}",
+                    // Explicit high-confidence file workflow command -> AgentPlanner + Guardian
+                    val planCmd = decision.plannerCommand ?: text
+                    _pipelineStage.value = AgentPipelineStage.PLAN
+                    val outcome = planner.planCommand(planCmd, allFolders, allFiles, allDocs, dups)
+
+                    _pipelineStage.value = AgentPipelineStage.VERIFY
+                    val strict = preferences.prefsFlow.first().strictApprovalMode
+                    val allowManaged = AllFilesAccessHelper.hasAllFilesAccess()
+                    val rootPrefix = AllFilesAccessHelper.sharedStorageRoot().absolutePath
+                    val validatedOps = outcome.proposedOperations.filter { op ->
+                        val verdict = GuardianSecurity.validateOperation(
+                            op = op,
+                            strictMode = strict,
+                            allowManagedFilePaths = allowManaged,
+                            allowedRootPrefix = rootPrefix,
+                        )
+                        if (!verdict.allowed) {
+                            logEvent(
+                                AgentPipelineStage.VERIFY,
+                                LogSeverity.SECURITY,
+                                verdict.level,
+                                "GUARDIAN",
+                                "Blocked unsafe proposal '${op.title}': ${verdict.reason}",
+                            )
+                        }
+                        verdict.allowed
+                    }
+
+                    if (validatedOps.isNotEmpty()) {
+                        operationDao.insertAll(validatedOps)
+                    }
+
+                    _pipelineStage.value = AgentPipelineStage.REMEMBER
+                    val truth = if (outcome.toolsUsed.isNotEmpty()) TruthLabel.VERIFIED else TruthLabel.DONT_KNOW
+                    commandDao.insert(
+                        CommandMessageEntity(
+                            role = if (outcome.toolsUsed.isNotEmpty()) "DETERMINISTIC" else "CLARIFY",
+                            title = outcome.title,
+                            body = outcome.body,
+                            toolsUsed = outcome.toolsUsed.joinToString(" · "),
+                            permissionLevel = outcome.permissionLevel.code,
+                            pendingOpsCount = validatedOps.size,
+                            truthLabel = truth.code,
+                            engineLabel = EngineType.DETERMINISTIC_PLANNER.label,
+                            sourceCitation = if (outcome.toolsUsed.isNotEmpty()) "AgentPlanner (${outcome.toolsUsed.joinToString(", ")})" else "no verified tool match",
+                        )
                     )
+                    logEvent(
+                        AgentPipelineStage.PLAN,
+                        LogSeverity.INFO,
+                        outcome.permissionLevel,
+                        "AGENT",
+                        "Planned '${outcome.title}' (${validatedOps.size} approval item(s) queued).",
+                        detail = "Command: $text",
+                    )
+                    return@withContext
                 }
-                verdict.allowed
-            }
 
-            if (validatedOps.isNotEmpty()) {
-                operationDao.insertAll(validatedOps)
-            }
+                ChatRouteType.CHAT -> {
+                    if (model.status != ModelRuntimeStatus.READY_LOADED) {
+                        val notLoadedReply = when (decision.language) {
+                            "bn" -> "লোকাল মডেল এখনো লোড হয়নি, তাই সাধারণ চ্যাট করতে পারছি না। নিচের LOAD MODEL বাটনে ট্যাপ করুন। টর্চ, ব্যাটারি, রিমাইন্ডার ও মেমোরি কমান্ড মডেল ছাড়াই কাজ করে।"
+                            "banglish" -> "Local model ekhono load hoyni, tai free chat korte parchi na. Nicher LOAD MODEL button e tap koro. Battery, torch, reminder, memory command model charai kaj kore."
+                            else -> "Local model isn't loaded yet, so I can't hold a free chat right now. Tap LOAD MODEL below — deterministic commands (battery, torch, reminders, memory) still work instantly."
+                        }
+                        commandDao.insert(
+                            CommandMessageEntity(
+                                role = "CHAT",
+                                title = "JARVIS // CHAT",
+                                body = notLoadedReply,
+                                toolsUsed = "model_not_loaded",
+                                permissionLevel = PermissionLevel.L0_READ.code,
+                                truthLabel = TruthLabel.DONT_KNOW.code,
+                                engineLabel = "LOCAL GGUF · CHAT",
+                                sourceCitation = "model status: ${model.status.label}",
+                            )
+                        )
+                        return@withContext
+                    }
 
-            _pipelineStage.value = AgentPipelineStage.REMEMBER
-            val truth = if (outcome.toolsUsed.isNotEmpty()) TruthLabel.VERIFIED else TruthLabel.DONT_KNOW
-            commandDao.insert(
-                CommandMessageEntity(
-                    role = "PLANNER",
-                    title = "${outcome.title} [$routerLabel]",
-                    body = outcome.body,
-                    toolsUsed = outcome.toolsUsed.joinToString(" · "),
-                    permissionLevel = outcome.permissionLevel.code,
-                    pendingOpsCount = validatedOps.size,
-                    truthLabel = truth.code,
-                    engineLabel = routerLabel,
-                    sourceCitation = if (outcome.toolsUsed.isNotEmpty()) "AgentPlanner (${outcome.toolsUsed.joinToString(", ")})" else "no verified tool match",
-                    tokenCount = llmTokens,
-                )
-            )
-            logEvent(
-                AgentPipelineStage.PLAN,
-                LogSeverity.INFO,
-                outcome.permissionLevel,
-                "AGENT",
-                "Planned '${outcome.title}' via $routerLabel (${validatedOps.size} approval item(s) queued).",
-                detail = "Command: $text",
-            )
+                    // Build ultra-short ChatML prompt (< ~60 base system tokens; NO tool schema!)
+                    val recentHistory = commandDao.getRecent(16).reversed()
+                    val memories = database.jarvisMemoryDao().getAll()
+                    val built = ChatPromptBuilder.buildChatMlPrompt(
+                        userMessage = text,
+                        history = recentHistory,
+                        memories = memories,
+                        contextLength = model.contextLength,
+                        languageHint = decision.language,
+                    )
+                    val memNote = if (built.memoryUsedKeys.isNotEmpty()) {
+                        "memory used: ${built.memoryUsedKeys.joinToString(", ")}"
+                    } else {
+                        "local conversation (not tool-verified)"
+                    }
+                    val streamHeader = CommandMessageEntity(
+                        id = -1L,
+                        role = "CHAT",
+                        title = "JARVIS // CHAT",
+                        body = "",
+                        toolsUsed = if (built.memoryUsedKeys.isNotEmpty()) "memory:${built.memoryUsedKeys.joinToString(",")}" else "chat_stream",
+                        permissionLevel = PermissionLevel.L0_READ.code,
+                        truthLabel = TruthLabel.INFERENCE.code,
+                        engineLabel = "LOCAL GGUF · CHAT",
+                        sourceCitation = memNote,
+                        tokenCount = built.totalEstimatedTokens,
+                    )
+                    _pipelineStage.value = AgentPipelineStage.EXECUTE
+                    _streamingChatMessage.value = streamHeader
+                    val sb = StringBuilder()
+                    val genResult = runCatching {
+                        llmProvider.generateStream(
+                            prompt = built.prompt,
+                            maxTokens = ChatPromptBuilder.DEFAULT_MAX_REPLY_TOKENS,
+                            temperature = 0.7f,
+                            topP = 0.9f,
+                            topK = 40,
+                            useChatTemplate = true,
+                        ).collect { piece ->
+                            sb.append(piece)
+                            _streamingChatMessage.value = streamHeader.copy(body = sb.toString())
+                        }
+                    }.also {
+                        _streamingChatMessage.value = null
+                    }
+
+                    val after = llmProvider.state.value
+                    val replyText = sb.toString().trim()
+                    val wasCancelled = after.genPhase == "CANCELLED"
+                    val finalBody = when {
+                        replyText.isNotBlank() && wasCancelled -> "$replyText\n[cancelled]"
+                        replyText.isNotBlank() -> replyText
+                        genResult.isFailure -> "Chat generation stopped: ${genResult.exceptionOrNull()?.message ?: after.statusDetail}"
+                        else -> "I didn't generate a reply for that. Try rephrasing or tap LOAD MODEL / RELOAD."
+                    }
+                    val finalTruth = if (replyText.isNotBlank()) TruthLabel.INFERENCE else TruthLabel.DONT_KNOW
+                    val totalTokens = built.totalEstimatedTokens + after.genTokenCount
+                    val ttftTag = if (after.lastTtftMs >= 0L) " · TTFT ${after.lastTtftMs}ms" else ""
+                    val tpsTag = if (after.lastTokensPerSec > 0f) " · ${String.format(java.util.Locale.US, "%.1f", after.lastTokensPerSec)} tok/s" else ""
+                    commandDao.insert(
+                        streamHeader.copy(
+                            id = 0L,
+                            body = finalBody,
+                            truthLabel = finalTruth.code,
+                            engineLabel = "LOCAL GGUF · CHAT$ttftTag$tpsTag",
+                            sourceCitation = memNote,
+                            tokenCount = totalTokens,
+                        )
+                    )
+                    logEvent(
+                        AgentPipelineStage.EXECUTE,
+                        if (replyText.isNotBlank()) LogSeverity.INFO else LogSeverity.WARN,
+                        PermissionLevel.L0_READ,
+                        "CHAT",
+                        "Chat reply (${after.genTokenCount} tok, sys=${built.systemPromptTokens}T, ctx~${built.totalEstimatedTokens}T$ttftTag).",
+                        detail = if (built.memoryUsedKeys.isNotEmpty()) "Memory used: ${built.memoryUsedKeys.joinToString(", ")}" else null,
+                    )
+                    if (replyText.isNotBlank() && !wasCancelled) {
+                        jarvis.voice.speak(replyText, muted)
+                    }
+                    return@withContext
+                }
+            }
         } finally {
+            _streamingChatMessage.value = null
             _pipelineStage.value = AgentPipelineStage.IDLE
         }
+    }
+
+    suspend fun reportWrongRoute(
+        originalUserPrompt: String,
+        message: CommandMessageEntity,
+        expectedRoute: ChatRouteType,
+    ) = withContext(Dispatchers.IO) {
+        val actualRoute = when (message.role) {
+            "PLANNER" -> "DETERMINISTIC"
+            else -> message.role
+        }
+        val cleanPrompt = originalUserPrompt.trim().take(80).ifBlank { "(unknown prompt)" }
+        val keySlug = cleanPrompt.lowercase(java.util.Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .take(20)
+            .ifBlank { "msg_${System.currentTimeMillis() % 10000}" }
+        saveJarvisMemory(
+            category = "LESSON",
+            key = "route_fix_$keySlug",
+            value = "\"$cleanPrompt\" should route to ${expectedRoute.label} (was $actualRoute)",
+            source = "owner feedback",
+        )
+        logEvent(
+            stage = AgentPipelineStage.REMEMBER,
+            severity = LogSeverity.WARN,
+            level = PermissionLevel.L1_ANALYZE,
+            actor = "ROUTE_FIX",
+            message = "Wrong route flagged: '$cleanPrompt' ($actualRoute → ${expectedRoute.label})",
+            detail = "input=$cleanPrompt|actual=$actualRoute|expected=${expectedRoute.label}",
+        )
     }
 
     suspend fun approveAndExecute(op: PendingOperationEntity, extraL4Confirmed: Boolean): ExecutionOutcome =

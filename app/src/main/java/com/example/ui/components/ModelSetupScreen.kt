@@ -221,7 +221,7 @@ fun ModelSetupScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     ToggleGroupRow(
-                        label = "FLASH ATTENTION (default: OFF)",
+                        label = "FLASH ATTENTION (default: AUTO)",
                         options = FlashAttnMode.entries.map { it.label to (draftCfg.flashAttnMode == it) },
                         onSelect = { idx ->
                             val next = draftCfg.copy(flashAttnMode = FlashAttnMode.entries[idx])
@@ -232,7 +232,7 @@ fun ModelSetupScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     ToggleGroupRow(
-                        label = "BATCH / UBATCH (default: 32/32)",
+                        label = "BATCH / UBATCH (default: 16/16)",
                         options = LlamaDiagnosticConfig.BATCH_PRESETS.map { (b, ub) ->
                             "$b/$ub" to (draftCfg.batchSize == b && draftCfg.ubatchSize == ub)
                         },

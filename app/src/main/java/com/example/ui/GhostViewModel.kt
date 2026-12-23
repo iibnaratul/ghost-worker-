@@ -138,6 +138,7 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
     val allFilesAccessGranted: StateFlow<Boolean> = repo.allFilesAccessGranted
     val nativeDirListing: StateFlow<NativeDirListing?> = repo.nativeDirListing
     val nativeSortOrder: StateFlow<FileSortOrder> = repo.nativeSortOrder
+    val streamingChatMessage: StateFlow<CommandMessageEntity?> = repo.streamingChatMessage
 
     private var activeScanJob: Job? = null
 
@@ -337,6 +338,17 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
 
     fun clearCommands() {
         viewModelScope.launch { repo.clearCommands() }
+    }
+
+    fun reportWrongRoute(
+        originalUserPrompt: String,
+        message: CommandMessageEntity,
+        expectedRoute: com.example.core.jarvis.ChatRouteType,
+    ) {
+        viewModelScope.launch {
+            repo.reportWrongRoute(originalUserPrompt, message, expectedRoute)
+            emitToast("Saved correction (${expectedRoute.label}). Reflection can draft a rule.")
+        }
     }
 
     fun proposeRename(file: IndexedFileEntity, newName: String) {

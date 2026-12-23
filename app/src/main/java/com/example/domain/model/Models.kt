@@ -140,9 +140,9 @@ enum class FlashAttnMode(val nativeCode: Int, val label: String) {
 data class LlamaDiagnosticConfig(
     val contextLength: Int = 1024,
     val threads: Int = 4,
-    val batchSize: Int = 32,
-    val ubatchSize: Int = 32,
-    val flashAttnMode: FlashAttnMode = FlashAttnMode.DISABLED,
+    val batchSize: Int = 16,
+    val ubatchSize: Int = 16,
+    val flashAttnMode: FlashAttnMode = FlashAttnMode.AUTO,
     val kvCacheType: String = "f16/f16",
     val gpuLayers: Int = 0,
     val fusedOpsNote: String = "No runtime fused-ops toggle in llama.cpp v1.2.0 C API; CPU-only",
@@ -152,8 +152,8 @@ data class LlamaDiagnosticConfig(
 
     companion object {
         val BATCH_PRESETS: List<Pair<Int, Int>> = listOf(
-            32 to 32,
             16 to 16,
+            32 to 32,
             64 to 64,
             128 to 64,
             256 to 128,

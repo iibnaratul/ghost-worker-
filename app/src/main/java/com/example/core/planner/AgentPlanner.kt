@@ -351,16 +351,50 @@ class AgentPlanner {
         )
     }
 
+    fun supportedCommandsHelp(language: String = "en"): PlannerOutcome {
+        val body = when (language) {
+            "bn" -> """
+                সহায়ক কমান্ডসমূহ:
+                • টর্চ চালু / বন্ধ করো · অ্যালার্ম ৭:৩০ am · অ্যাপ খোলো
+                • ব্যাটারি / স্টোরেজ / ডেইলি ব্রিফ / হেলথ চেক
+                • মনে রাখো <তথ্য> · আমার নাম কী · আমার সম্পর্কে কী জানো
+                • find duplicate images · organize downloads · summarize every PDF · report of largest files · find documents containing <word>
+                • সাধারণ চ্যাট: হাই, কেমন আছো, প্রশ্ন বা ব্যাখ্যা — সরাসরি লোকাল LLM উত্তর দেবে।
+            """.trimIndent()
+            "banglish" -> """
+                Supported commands:
+                • Device: torch on/off · open <app> · set alarm 7:30 am · battery koto · storage koto · daily brief
+                • Memory: remember that <fact> · amar nam <Name> · amar nam ki · what do you know about me
+                • Files: find duplicate images · organize downloads · summarize every PDF · report of largest files · find documents containing <word>
+                • Chat: hi, ki khobor, general question — directly streams from local GGUF model.
+            """.trimIndent()
+            else -> """
+                Supported commands:
+                • Device: torch on/off · open <app> · set alarm 7:30 am · remind me <text> · battery status · storage report · daily brief · health check
+                • Memory: remember that <fact> · my name is <Name> · what is my name · what do you know about me
+                • Files: find duplicate images · organize downloads · summarize every PDF · create a report of largest files · find documents containing <word> · prepare a folder structure for <project>
+                • Sandbox: sh ls · term pwd · env
+                • Chat: greet or ask any general question — streams directly from local GGUF.
+            """.trimIndent()
+        }
+        return PlannerOutcome(
+            title = "HELP // SUPPORTED COMMANDS",
+            body = body,
+            toolsUsed = emptyList(),
+            permissionLevel = PermissionLevel.L0_READ,
+        )
+    }
+
     private fun handleFallbackPlan(
         cmd: String,
         files: List<IndexedFileEntity>,
         documents: List<DocumentIntelligenceEntity>,
     ): PlannerOutcome {
-        val searchOutcome = handleSearch(cmd, files, documents)
-        return searchOutcome.copy(
-            title = "DETERMINISTIC ROUTER",
-            body = searchOutcome.body +
-                "\n\nSupported commands: organize downloads · find duplicate images · summarize every PDF · create a report of largest files · find documents containing <word> · prepare a folder structure for <project>."
+        return PlannerOutcome(
+            title = "CLARIFY INTENT",
+            body = "I didn't match a specific file tool for \"${cmd.take(60)}\". Did you want me to search indexed files, run a file report, or just chat?",
+            toolsUsed = emptyList(),
+            permissionLevel = PermissionLevel.L0_READ,
         )
     }
 
@@ -369,7 +403,7 @@ class AgentPlanner {
             Regex("containing\\s+(?:the\\s+word\\s+)?[\"']?([a-zA-Z0-9_\\- ]{2,32})", RegexOption.IGNORE_CASE),
             Regex("related\\s+to\\s+(?:my\\s+)?[\"']?([a-zA-Z0-9_\\- ]{2,32})", RegexOption.IGNORE_CASE),
             Regex("find\\s+(?:files\\s+|documents\\s+)?[\"']?([a-zA-Z0-9_\\-]{2,32})", RegexOption.IGNORE_CASE),
-            Regex("search\\s+[\"']?([a-zA-Z0-9_\\- ]{2,32})", RegexOption.IGNORE_CASE),
+            Regex("search\\s+(?:for\\s+)?[\"']?([a-zA-Z0-9_\\- ]{2,32})", RegexOption.IGNORE_CASE),
         )
         for (p in patterns) {
             val match = p.find(cmd)?.groupValues?.get(1)?.trim()
@@ -377,6 +411,6 @@ class AgentPlanner {
                 return match.removeSuffix("folder").removeSuffix("project").trim()
             }
         }
-        return cmd.split(Regex("\\s+")).lastOrNull { it.length >= 3 }.orEmpty()
+        return ""
     }
 }

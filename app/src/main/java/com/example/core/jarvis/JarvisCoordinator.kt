@@ -79,8 +79,9 @@ class JarvisCoordinator(
         duplicateGroupCount: Int,
         duplicateWastedBytes: Long,
         fileCount: Int,
+        overrideRoute: DeterministicRoute? = null,
     ): CommandMessageEntity? = withContext(Dispatchers.IO) {
-        val route = DeterministicRouter.route(rawCommand) ?: return@withContext null
+        val route = overrideRoute ?: DeterministicRouter.route(rawCommand) ?: return@withContext null
         val isBn = route.matchedLanguage == "bn"
         when (route.tool) {
             "torch" -> {
@@ -156,10 +157,38 @@ class JarvisCoordinator(
                     truth = TruthLabel.MEMORY,
                     citation = "Room jarvis_memories · key=$key",
                     level = PermissionLevel.L2_PROPOSE,
+                    role = "MEMORY",
+                    engine = "LOCAL MEMORY",
                 )
             }
 
             "recall_memory" -> {
+                if (route.arg == "owner_name") {
+                    val nameMem = memoryDao.findByKey("owner_name")
+                    val body = if (nameMem != null && nameMem.value.isNotBlank()) {
+                        when (route.matchedLanguage) {
+                            "bn" -> "আপনার নাম ${nameMem.value}। (উৎস: ${nameMem.source}, ${Formatters.dateTime(nameMem.updatedAt)})"
+                            "banglish" -> "Tomar nam ${nameMem.value}. (source: ${nameMem.source}, ${Formatters.dateTime(nameMem.updatedAt)})"
+                            else -> "Your name is ${nameMem.value}. (source: ${nameMem.source}, ${Formatters.dateTime(nameMem.updatedAt)})"
+                        }
+                    } else {
+                        when (route.matchedLanguage) {
+                            "bn" -> "আমি এখনো আপনার নাম জানি না। বলুন: \"আমার নাম <নাম>\"।"
+                            "banglish" -> "Ami ekhono tomar nam jani na. Bolo: \"amar nam <Name>\"."
+                            else -> "I don't know your name yet. Say \"my name is <Name>\" or answer the curiosity prompt."
+                        }
+                    }
+                    return@withContext buildMsg(
+                        title = "MEMORY RECALL",
+                        body = body,
+                        tool = "recall_memory",
+                        truth = if (nameMem != null) TruthLabel.MEMORY else TruthLabel.DONT_KNOW,
+                        citation = if (nameMem != null) "Room jarvis_memories · key=owner_name" else "owner_name not stored",
+                        level = PermissionLevel.L0_READ,
+                        role = "MEMORY",
+                        engine = "LOCAL MEMORY",
+                    )
+                }
                 val memories = memoryDao.getAll()
                 val body = if (memories.isEmpty()) {
                     if (isBn) "এখনো কোনো ব্যক্তিগত মেমোরি সংরক্ষিত নেই।" else "I have no saved owner memories yet. Tell me \"remember that ...\" or answer the curiosity prompt."
@@ -175,6 +204,8 @@ class JarvisCoordinator(
                     truth = if (memories.isEmpty()) TruthLabel.DONT_KNOW else TruthLabel.MEMORY,
                     citation = "Room jarvis_memories (${memories.size} row(s))",
                     level = PermissionLevel.L0_READ,
+                    role = "MEMORY",
+                    engine = "LOCAL MEMORY",
                 )
             }
 
@@ -610,15 +641,17 @@ class JarvisCoordinator(
         citation: String,
         level: PermissionLevel,
         pendingOps: Int = 0,
+        role: String = "DETERMINISTIC",
+        engine: String = EngineType.DETERMINISTIC_PLANNER.label,
     ) = CommandMessageEntity(
-        role = "DETERMINISTIC",
+        role = role,
         title = title,
         body = body,
         toolsUsed = tool,
         permissionLevel = level.code,
         pendingOpsCount = pendingOps,
         truthLabel = truth.code,
-        engineLabel = EngineType.DETERMINISTIC_PLANNER.label,
+        engineLabel = engine,
         sourceCitation = citation,
     )
 }

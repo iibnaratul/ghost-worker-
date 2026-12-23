@@ -109,6 +109,7 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
     val logs by viewModel.logs.collectAsStateWithLifecycle()
     val notes by viewModel.notes.collectAsStateWithLifecycle()
     val commands by viewModel.commands.collectAsStateWithLifecycle()
+    val streamingChatMessage by viewModel.streamingChatMessage.collectAsStateWithLifecycle()
     val modelState by viewModel.modelState.collectAsStateWithLifecycle()
     val pipelineStage by viewModel.pipelineStage.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
@@ -449,6 +450,7 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                 GhostTab.BRAIN -> BrainScreen(
                                     modelState = modelState,
                                     commands = commands,
+                                    streamingMessage = streamingChatMessage,
                                     onPickModel = { modelPicker.launch(arrayOf("*/*")) },
                                     onOpenModelSetup = { viewModel.openModelSetup() },
                                     onLoadModel = { viewModel.loadModel() },
@@ -457,6 +459,7 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onSubmitCommand = { viewModel.submitCommand(it) },
                                     onClearCommands = { viewModel.clearCommands() },
                                     onOpenApprovals = { viewModel.selectTab(GhostTab.ACTIVITY) },
+                                    onReportWrongRoute = { prompt, msg, expected -> viewModel.reportWrongRoute(prompt, msg, expected) },
                                     curiosityQuestion = curiosityQuestion,
                                     onSaveCuriosity = { q, ans -> viewModel.saveCuriosityAnswer(q, ans) },
                                     onSkipCuriosity = { viewModel.skipCuriosityQuestion(it) },
