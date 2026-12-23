@@ -25,6 +25,24 @@ object DeterministicRouter {
         val lower = text.lowercase(Locale.US)
         val lang = detectLanguage(text)
 
+        // Device model / phone fact
+        if (containsAny(lower, "device model", "phone model", "what phone", "which phone", "mobile model", "model ki", "phone er model")) {
+            return DeterministicRoute("device_model", "Nothing Phone 3a", matchedLanguage = lang)
+        }
+        // Today's date
+        if (containsAny(lower, "today's date", "todays date", "current date", "what is the date", "ajker date", "আজকের তারিখ")) {
+            val df = java.text.SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.US).format(java.util.Date())
+            return DeterministicRoute("current_date", df, matchedLanguage = lang)
+        }
+        // Assistant identity / who are you
+        if (containsAny(lower, "tumi ke", "who are you", "what is your name", "what's your name", "tomar nam ki", "তোমার নাম কী")) {
+            return DeterministicRoute("assistant_identity", "GHOST//WORKER Jarvis (Qwen2.5-1.5B local GGUF)", matchedLanguage = lang)
+        }
+        // Curiosity ask
+        if (containsAny(lower, "ask me questions", "curiosity", "ask question", "kicchu jiggesh koro", "kichu jiggesh karo")) {
+            return DeterministicRoute("curiosity_ask", "", matchedLanguage = lang)
+        }
+
         // 1. Torch / Flashlight (EN / BN / Banglish)
         if (containsAny(lower, "torch", "flashlight", "টর্চ", "ফ্ল্যাশলাইট", "লাইট")) {
             val turnOff = containsAny(lower, "off", "stop", "close", "বন্ধ", "অফ", "bondho", "niva")

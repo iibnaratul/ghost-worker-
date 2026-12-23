@@ -34,8 +34,6 @@ class ChatRoutingTest {
             "kemon acho?",
             "কেমন আছো?",
             "valo acho?",
-            "tumi ke?",
-            "tomar nam ki?",
             "ki koro?",
             "dhonnobad",
             "thanks",

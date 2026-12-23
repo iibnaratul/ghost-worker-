@@ -85,6 +85,7 @@ object ActionGrounding {
         Regex("\\b(?:proceeding with|ensuring all|this process will be completed|once (?:the )?organization is complete|once (?:it's|it is) done,? i'll notify)\\b", RegexOption.IGNORE_CASE),
         Regex("\\b(?:successfully|already)\\s+(?:moved|organized|organised|separated|deleted|renamed|sorted)\\b", RegexOption.IGNORE_CASE),
         Regex("\\bi\\s+(?:moved|deleted|renamed|separated|organized|organised)\\s+(?:all|your|the|\\d+)\\b", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:searched the web|search the web|browsed the internet|browse the internet|turned on your smart home|smart home lights|sent an email|created by anthropic|creators of claude)\\b", RegexOption.IGNORE_CASE),
         Regex("(?:সরিয়ে ফেলেছি|আলাদা করে দিয়েছি|গুছিয়ে দিয়েছি|মুছে ফেলেছি|আমি এখন গুছাচ্ছি|কাজ শেষ হলে জানাব|move kore diyechi|separate kore diyechi)", RegexOption.IGNORE_CASE),
     )
 
