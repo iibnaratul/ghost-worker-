@@ -410,14 +410,49 @@ fun FilesScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("${duplicates.size} SHA-256 DUPLICATE CLUSTER(S)", style = MaterialTheme.typography.labelLarge, color = SignalAmber)
-                                Text("Reclaimable: ${Formatters.bytes(wasted)} · Tap to ${if (showDuplicatesOnly) "show all" else "filter"}", style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
+                                Text("${duplicates.size} TRUE SHA-256 DUPLICATE CLUSTER(S)", style = MaterialTheme.typography.labelLarge, color = SignalAmber)
+                                Text("Reclaimable: ${Formatters.bytes(wasted)} · Distinct paths only (mirrors excluded)", style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
                             }
                             SignalBadge(
                                 text = if (showDuplicatesOnly) "FILTER ON" else "VIEW",
                                 color = SignalAmber,
                                 backgroundColor = SurfacePanel,
                             )
+                        }
+                    }
+                }
+                if (showDuplicatesOnly) {
+                    items(duplicates.take(30), key = { "dup_cluster_${it.sha256}" }) { cluster ->
+                        GhostPanel(borderColor = HairlineBorder, padding = 10.dp) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "${cluster.fileCount} copies · ${Formatters.bytes(cluster.sizeBytes)} each",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = SignalAmber,
+                                    )
+                                    Text(
+                                        text = "sha:${cluster.sha256.take(8)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = GlyphDim,
+                                    )
+                                }
+                                val displayPaths = cluster.filePaths.ifEmpty { cluster.fileNames }
+                                displayPaths.take(4).forEach { p ->
+                                    Text("• $p", style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
+                                }
+                                if (displayPaths.size > 4) {
+                                    Text("…+${displayPaths.size - 4} more copy(s)", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                                }
+                                Text(
+                                    "Reclaimable: ${Formatters.bytes(cluster.totalWastedBytes)} · Delete requires L4 approval (no mirror deletes).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = GlyphGrey,
+                                )
+                            }
                         }
                     }
                 }

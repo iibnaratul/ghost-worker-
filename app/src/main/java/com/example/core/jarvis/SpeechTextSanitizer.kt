@@ -9,6 +9,7 @@ data class TtsVoiceInfo(
     val isNetworkRequired: Boolean,
     val qualityLabel: String, // HIGH, NORMAL, ROBOTIC-FALLBACK
     val qualityScore: Int,
+    val genderLabel: String = "UNKNOWN", // MALE, FEMALE, UNKNOWN
 )
 
 /**
@@ -17,13 +18,15 @@ data class TtsVoiceInfo(
  * - Expands abbreviations (TTFT, SAF, GGUF, RAM, GB/MB/KB, tok/s, ms).
  * - Formats decimals naturally ("136.4 GB" -> "136 point 4 gigabytes").
  * - Splits streaming output into complete spoken sentences for low-latency speech.
- * - Classifies Android TTS voices honestly (HIGH / NORMAL / ROBOTIC-FALLBACK).
+ * - Classifies Android TTS voices honestly (HIGH / NORMAL / ROBOTIC-FALLBACK) and gender hint.
  */
 object SpeechTextSanitizer {
 
     const val MAX_SPOKEN_CHARS = 260
     const val DEFAULT_SPEECH_RATE = 0.95f
-    const val DEFAULT_SPEECH_PITCH = 1.0f
+    const val DEFAULT_SPEECH_PITCH = 0.85f
+    const val JARVIS_AUDITION_EN = "Hello Ratul, I am Jarvis. Sob system thik ache."
+    const val JARVIS_AUDITION_BN = "নমস্কার রাতুল, আমি জার্ভিস। সব সিস্টেম ঠিক আছে।"
 
     private val dropLinePrefixes = listOf(
         "source:", "tools:", "ctx ~", "plan id:", "rollback:", "hash:", "sha-256:",
@@ -181,6 +184,59 @@ object SpeechTextSanitizer {
             else ->
                 "ROBOTIC-FALLBACK" to 1
         }
+    }
+
+    /**
+     * Best-effort gender hint from standard Android / Google TTS / Piper voice names.
+     * Clearly reports UNKNOWN rather than guessing when voice identifier is opaque.
+     */
+    fun classifyVoiceGender(voiceName: String): String {
+        val lower = voiceName.lowercase(Locale.US)
+        val maleTokens = listOf(
+            "male", "man", "guy", "alan", "ryan", "daniel", "arthur", "george", "oliver", "harry",
+            "gbd", "gbb", "rjs", "tpd", "iom", "iog", "sfg", "enet", "enc", "bnx-m", "bn-bd-x-ban-local",
+            "en-gb-x-rjs", "en-gb-x-gbd", "en-us-x-tpd", "en-us-x-iom", "en-us-x-iog",
+        )
+        val femaleTokens = listOf(
+            "female", "woman", "girl", "samantha", "victoria", "serena", "karen", "moira", "aria",
+            "tpf", "iol", "iob", "sff", "gba", "gbc", "fis", "en-gb-x-gba", "en-gb-x-gbc",
+            "en-us-x-tpf", "en-us-x-sfg", "en-us-x-iol",
+        )
+        return when {
+            femaleTokens.any { lower.contains(it) } && !lower.contains("male") -> "FEMALE"
+            maleTokens.any { lower.contains(it) } -> "MALE"
+            else -> "UNKNOWN"
+        }
+    }
+
+    /**
+     * Splits text into consecutive script runs so Bengali Unicode text is never silently
+     * read by an English-phoneme voice. Returns pairs of (chunk, isBanglaScript).
+     */
+    fun splitByScript(text: String): List<Pair<String, Boolean>> {
+        if (text.isBlank()) return emptyList()
+        val result = mutableListOf<Pair<String, Boolean>>()
+        val buf = StringBuilder()
+        var currentIsBn: Boolean? = null
+        val words = text.trim().split(Regex("\\s+"))
+        for (word in words) {
+            val isBn = isBanglaText(word)
+            if (currentIsBn == null) {
+                currentIsBn = isBn
+                buf.append(word)
+            } else if (currentIsBn == isBn) {
+                buf.append(' ').append(word)
+            } else {
+                result.add(buf.toString() to currentIsBn)
+                buf.clear()
+                currentIsBn = isBn
+                buf.append(word)
+            }
+        }
+        if (buf.isNotEmpty() && currentIsBn != null) {
+            result.add(buf.toString() to currentIsBn)
+        }
+        return result
     }
 
     fun isBanglaText(text: String): Boolean = text.any { it in '\u0980'..'\u09FF' }

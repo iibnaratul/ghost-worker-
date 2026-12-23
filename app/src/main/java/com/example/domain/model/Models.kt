@@ -231,6 +231,7 @@ data class DuplicateGroup(
     val totalWastedBytes: Long,
     val fileNames: List<String>,
     val fileIds: List<Long>,
+    val filePaths: List<String> = emptyList(),
 )
 
 data class StorageBreakdownItem(

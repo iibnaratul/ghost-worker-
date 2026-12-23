@@ -115,6 +115,12 @@ object PendingActionMachine {
         // Order matters: cancel / park / notify / status / scan / auth / advance
         if (norm in cancelPhrases || lower.startsWith("cancel ")) return PendingFollowUpIntent.Cancel
         if (norm in parkPhrases || lower.startsWith("new chat")) return PendingFollowUpIntent.ParkForNewChat
+
+        // Never hijack identity, greeting, help, capability, memory, or deterministic commands
+        val peek = ChatRouter.classify(rawInput)
+        if (peek.type in setOf(ChatRouteType.HELP, ChatRouteType.CAPABILITY, ChatRouteType.MEMORY)) return null
+        if (peek.type == ChatRouteType.DETERMINISTIC && peek.deterministicRoute != null) return null
+
         if (notifyPhrases.any { lower.contains(it) }) return PendingFollowUpIntent.NotifyWhenDone
         if (statusPhrases.any { lower.contains(it) }) return PendingFollowUpIntent.Status
         if (norm in scanPhrases || norm.startsWith("scan ") || norm.startsWith("acan")) return PendingFollowUpIntent.RequestScan

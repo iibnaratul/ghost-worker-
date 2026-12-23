@@ -40,6 +40,7 @@ import com.example.ui.theme.OledBlack
 import com.example.ui.theme.SectionHeader
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalBadge
+import com.example.ui.theme.SignalCyan
 import com.example.ui.theme.SignalGreen
 import com.example.ui.theme.SignalRed
 import com.example.ui.theme.SurfacePanel
@@ -63,6 +64,8 @@ fun SettingsScreen(
     onStopSpeaking: () -> Unit = {},
     onUpdateVoicePrefs: (voiceEn: String?, voiceBn: String?, rate: Float?, pitch: Float?, sttLocale: String?) -> Unit = { _, _, _, _, _ -> },
     onAuditionVoice: (voiceName: String, sampleLang: String) -> Unit = { _, _ -> },
+    onSetVoiceVerdict: (voiceName: String, verdict: String) -> Unit = { _, _ -> },
+    onResetVoiceDefaults: () -> Unit = {},
     onOpenSystemTtsSettings: () -> Unit = {},
 ) {
     var ctxSlider by remember(prefs.contextLength) { mutableFloatStateOf(prefs.contextLength.toFloat()) }
@@ -249,13 +252,23 @@ fun SettingsScreen(
                     valueRange = 0.70f..1.40f,
                     colors = SliderDefaults.colors(thumbColor = GlyphWhite, activeTrackColor = GlyphWhite, inactiveTrackColor = SurfacePanel),
                 )
-                Text("SPEECH PITCH: ${String.format(java.util.Locale.US, "%.2f", pitchSlider)} (default 1.00)", style = MaterialTheme.typography.labelMedium, color = GlyphWhite)
+                Text("SPEECH PITCH: ${String.format(java.util.Locale.US, "%.2f", pitchSlider)} (default 0.85 · male Jarvis)", style = MaterialTheme.typography.labelMedium, color = GlyphWhite)
                 Slider(
                     value = pitchSlider,
                     onValueChange = { pitchSlider = it },
                     onValueChangeFinished = { onUpdateVoicePrefs(null, null, null, pitchSlider, null) },
-                    valueRange = 0.80f..1.30f,
+                    valueRange = 0.75f..1.30f,
                     colors = SliderDefaults.colors(thumbColor = GlyphWhite, activeTrackColor = GlyphWhite, inactiveTrackColor = SurfacePanel),
+                )
+                Spacer(Modifier.height(6.dp))
+                GhostActionButton(
+                    label = "RESET TO JARVIS DEFAULT (MALE en-GB · 0.85 / 0.95)",
+                    onClick = {
+                        rateSlider = 0.95f
+                        pitchSlider = 0.85f
+                        onResetVoiceDefaults()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(6.dp))
                 Text("PUSH-TO-TALK LOCALE", style = MaterialTheme.typography.labelSmall, color = GlyphGrey)
@@ -289,57 +302,92 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (availableVoices.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text("INSTALLED VOICES (${availableVoices.size}) · SELECT BEST OFFLINE VOICE", style = MaterialTheme.typography.labelSmall, color = GlyphGrey)
-                    Spacer(Modifier.height(6.dp))
-                    availableVoices.take(10).forEach { v ->
-                        val isBn = v.localeTag.startsWith("bn", ignoreCase = true)
-                        val selected = if (isBn) prefs.ttsVoiceNameBn == v.name else prefs.ttsVoiceNameEn == v.name
-                        val qColor = when (v.qualityLabel) {
-                            "HIGH" -> SignalGreen
-                            "NORMAL" -> SignalAmber
-                            else -> SignalRed
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        GhostPanel(borderColor = if (selected) SignalGreen else SurfacePanel, padding = 8.dp) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${v.displayLanguage} · ${v.name.takeLast(22)}", style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        SignalBadge(text = v.qualityLabel, color = qColor, backgroundColor = SurfacePanel)
-                                        SignalBadge(
-                                            text = if (v.isNetworkRequired) "NETWORK" else "OFFLINE",
-                                            color = if (v.isNetworkRequired) SignalRed else SignalGreen,
-                                            backgroundColor = SurfacePanel,
+                    val verdicts = remember(prefs.ttsVoiceVerdictsCsv) {
+                        com.example.data.local.preferences.GhostPreferences.parseVoiceVerdicts(prefs.ttsVoiceVerdictsCsv)
+                    }
+                    val enVoices = availableVoices.filter { !it.localeTag.startsWith("bn", ignoreCase = true) }.take(8)
+                    val bnVoices = availableVoices.filter { it.localeTag.startsWith("bn", ignoreCase = true) }.take(6)
+                    val groups = listOf("ENGLISH (en-GB MALE FIRST)" to enVoices, "BANGLA (bn-BD / bn-IN)" to bnVoices)
+                        .filter { it.second.isNotEmpty() }
+
+                    groups.forEach { (groupTitle, list) ->
+                        Spacer(Modifier.height(10.dp))
+                        Text("$groupTitle · ${list.size} SHOWN", style = MaterialTheme.typography.labelSmall, color = GlyphGrey)
+                        list.forEach { v ->
+                            val isBn = v.localeTag.startsWith("bn", ignoreCase = true)
+                            val selected = if (isBn) prefs.ttsVoiceNameBn == v.name else prefs.ttsVoiceNameEn == v.name
+                            val verdict = verdicts[v.name.replace(",", "_").replace("=", "_")]
+                            val qColor = when (v.qualityLabel) {
+                                "HIGH" -> SignalGreen
+                                "NORMAL" -> SignalAmber
+                                else -> SignalRed
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            GhostPanel(borderColor = if (selected) SignalGreen else SurfacePanel, padding = 8.dp) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("${v.displayLanguage} · ${v.name.takeLast(24)}", style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
+                                            Spacer(Modifier.height(2.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                SignalBadge(text = v.qualityLabel, color = qColor, backgroundColor = SurfacePanel)
+                                                SignalBadge(
+                                                    text = if (v.genderLabel == "UNKNOWN") "NEUTRAL?" else v.genderLabel,
+                                                    color = when (v.genderLabel) {
+                                                        "MALE" -> SignalCyan
+                                                        "FEMALE" -> SignalAmber
+                                                        else -> GlyphGrey
+                                                    },
+                                                    backgroundColor = SurfacePanel,
+                                                )
+                                                SignalBadge(
+                                                    text = if (v.isNetworkRequired) "NETWORK" else "OFFLINE",
+                                                    color = if (v.isNetworkRequired) SignalRed else SignalGreen,
+                                                    backgroundColor = SurfacePanel,
+                                                )
+                                            }
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            GhostChipButton(
+                                                label = if (isBn) "SAMPLE" else "TEST",
+                                                selected = false,
+                                                onClick = { onAuditionVoice(v.name, if (isBn) "bn" else "en") },
+                                            )
+                                            GhostChipButton(
+                                                label = if (selected) "USED" else "USE",
+                                                selected = selected,
+                                                onClick = {
+                                                    if (isBn) onUpdateVoicePrefs(null, v.name, null, null, null)
+                                                    else onUpdateVoicePrefs(v.name, null, null, null, null)
+                                                },
+                                            )
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("VERDICT:", style = MaterialTheme.typography.labelSmall, color = GlyphDim)
+                                        GhostChipButton(
+                                            label = "LIKE",
+                                            selected = verdict == "LIKE",
+                                            onClick = { onSetVoiceVerdict(v.name, "LIKE") },
+                                        )
+                                        GhostChipButton(
+                                            label = "ROBOTIC",
+                                            selected = verdict == "ROBOTIC",
+                                            onClick = { onSetVoiceVerdict(v.name, "ROBOTIC") },
                                         )
                                     }
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    GhostChipButton(
-                                        label = if (isBn) "SAMPLE" else "TEST",
-                                        selected = false,
-                                        onClick = { onAuditionVoice(v.name, if (isBn) "bn" else "en") },
-                                    )
-                                    GhostChipButton(
-                                        label = if (selected) "USED" else "USE",
-                                        selected = selected,
-                                        onClick = {
-                                            if (isBn) onUpdateVoicePrefs(null, v.name, null, null, null)
-                                            else onUpdateVoicePrefs(v.name, null, null, null, null)
-                                        },
-                                    )
                                 }
                             }
                         }
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(
-                    "Optional offline neural voice upgrade (NOT bundled): Piper / sherpa-onnx VITS English (~60 MB) or Bangla MMS/VITS (~110 MB) can sound more natural than Android's fallback voice. Requires explicit owner approval and Nothing Phone 3a RAM/latency benchmark.",
+                    "OFFLINE NEURAL VOICE STATUS (NOT INSTALLED): This APK has zero INTERNET permission, so no in-app download is performed. Candidate Piper / sherpa-onnx VITS male packs for a future approved sideload build: en_GB-alan-medium (~63 MB), en_US-ryan-medium (~63 MB), en_GB-northern_english_male-medium (~63 MB), bn MMS/VITS (~110 MB). Bangla sentences automatically stay separate from English phonemes.",
                     style = MaterialTheme.typography.labelSmall,
                     color = GlyphDim,
                 )

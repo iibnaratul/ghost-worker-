@@ -98,6 +98,7 @@ fun BrainScreen(
     onPickModel: () -> Unit,
     onOpenModelSetup: () -> Unit,
     onLoadModel: () -> Unit,
+    onReloadModel: () -> Unit = onLoadModel,
     onUnloadModel: () -> Unit,
     onCancelInference: () -> Unit,
     onSubmitCommand: (String) -> Unit,
@@ -228,12 +229,41 @@ fun BrainScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = GlyphDim,
                     )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val cfgLabel = "CFG: ${modelState.diagConfig.flashAttnMode.label} · ${modelState.diagConfig.batchSize}/${modelState.diagConfig.ubatchSize} · t${modelState.diagConfig.threads} · c${modelState.contextLength}"
+                        SignalBadge(text = cfgLabel, color = SignalCyan, backgroundColor = SurfacePanel)
+                        val warmText = when (modelState.status) {
+                            ModelRuntimeStatus.READY_LOADED -> "WARM"
+                            ModelRuntimeStatus.LOADING -> "LOADING"
+                            ModelRuntimeStatus.GENERATING -> "BUSY"
+                            else -> "COLD"
+                        }
+                        val warmColor = when (modelState.status) {
+                            ModelRuntimeStatus.READY_LOADED -> SignalGreen
+                            ModelRuntimeStatus.LOADING, ModelRuntimeStatus.GENERATING -> SignalCyan
+                            else -> SignalAmber
+                        }
+                        SignalBadge(text = warmText, color = warmColor, backgroundColor = SurfacePanel)
+                    }
                     modelState.headerInfo?.takeIf { it.isValid }?.let { h ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "GGUF v${h.version} · ${h.architecture.ifBlank { "arch?" }} · ${h.quantization.ifBlank { "?" }} · ${Formatters.bytes(h.fileSizeBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = GlyphDim,
+                        )
+                    }
+                    if (modelState.lastComputeError.isNotBlank()) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "GGUF v${h.version} · ${h.architecture.ifBlank { "arch?" }} · ${h.quantization.ifBlank { "?" }} · ${modelState.diagConfig.flashAttnMode.label} ${modelState.diagConfig.batchSize}/${modelState.diagConfig.ubatchSize} · ${Formatters.bytes(h.fileSizeBytes)}",
+                            text = "LAST ENGINE ERROR: ${modelState.lastComputeError.take(140)}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = SignalCyan,
+                            color = SignalRed,
                         )
                     }
                     Spacer(Modifier.height(10.dp))
@@ -243,18 +273,24 @@ fun BrainScreen(
                             onClick = onOpenModelSetup,
                             modifier = Modifier.weight(1f).testTag("brain_pick_model"),
                         )
-                        when (modelState.status) {
-                            ModelRuntimeStatus.READY_LOADED -> GhostActionButton(
-                                label = "UNLOAD RAM",
-                                onClick = onUnloadModel,
-                                destructive = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            ModelRuntimeStatus.GENERATING -> GhostActionButton(
+                        when {
+                            modelState.status == ModelRuntimeStatus.GENERATING -> GhostActionButton(
                                 label = "CANCEL",
                                 onClick = onCancelInference,
                                 destructive = true,
                                 modifier = Modifier.weight(1f).testTag("brain_cancel_model"),
+                            )
+                            modelState.status == ModelRuntimeStatus.READY_LOADED && modelState.lastComputeError.isNotBlank() -> GhostActionButton(
+                                label = "RELOAD",
+                                onClick = onReloadModel,
+                                primary = true,
+                                modifier = Modifier.weight(1f).testTag("brain_reload_model"),
+                            )
+                            modelState.status == ModelRuntimeStatus.READY_LOADED -> GhostActionButton(
+                                label = "UNLOAD RAM",
+                                onClick = onUnloadModel,
+                                destructive = true,
+                                modifier = Modifier.weight(1f),
                             )
                             else -> GhostActionButton(
                                 label = "LOAD MODEL",

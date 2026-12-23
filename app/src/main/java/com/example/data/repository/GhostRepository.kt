@@ -432,12 +432,23 @@ class GhostRepository(
 
             scanFolderById(entity.id, "INITIAL_GRANT")
 
-            // Auto-resume any open PendingAction covered by this newly authorized tree!
+            // Auto-resume ANY open PendingAction or ActionTaskState covered by this newly authorized tree!
             val openPa = _pendingAction.value
             if (openPa != null && openPa.isOpen &&
                 SafPathMatcher.treeCoversTarget(uriStr, name, openPa.targetPath)
             ) {
                 buildLanguagePlanForAction(openPa.copy(parked = false), "en")
+            } else {
+                val pendingTask = _pendingActionTask.value
+                if (pendingTask.isActive && pendingTask.targetCategory != null) {
+                    val hint = pendingTask.folderHint
+                    if (hint == null || SafPathMatcher.treeCoversTarget(uriStr, name, hint)) {
+                        val freshFolders = folderDao.getAll()
+                        _pendingActionTask.value = ActionTaskState()
+                        val muted = preferences.prefsFlow.first().ttsMuted
+                        planOrganizeFolder(name, pendingTask.targetCategory, "en", freshFolders, muted)
+                    }
+                }
             }
 
             Result.success(entity)
@@ -720,35 +731,30 @@ class GhostRepository(
             val muted = prefs.ttsMuted
             jarvis.voice.applyVoiceConfig(prefs.ttsVoiceNameEn, prefs.ttsVoiceNameBn, prefs.ttsRate, prefs.ttsPitch)
 
-            // FIX 2: Active PendingAction state machine runs FIRST (before ChatRouter / LLM!)
+            // Part A Routing Order:
+            // 1. Explicit cancel/stop of pending action -> cancel + receipt
+            // 2. Pending-action follow-up (affirmation/status/scan/authorized/notify) -> state machine
             val openPa = _pendingAction.value
             val followUp = PendingActionMachine.detectFollowUp(text, openPa)
             if (followUp != null && openPa != null) {
+                if (followUp == PendingFollowUpIntent.Cancel) {
+                    _pendingActionTask.value = ActionTaskState()
+                }
                 handlePendingFollowUp(followUp, openPa, allFolders, muted)
                 return@withContext
             }
 
-            // FIX 4: Exact organize-music-by-language request (e.g. Download/snaptube/snaptube audio)
-            val langReq = PendingActionMachine.parseOrganizeByLanguageRequest(text)
-            if (langReq != null) {
-                val (targetPath, categories, _) = langReq
-                val newAction = PendingAction(
-                    id = "pa_${System.currentTimeMillis()}",
-                    type = "organize_music_by_language",
-                    targetPath = targetPath,
-                    categories = categories,
-                    state = PendingActionState.NEEDS_AUTH,
-                )
-                persistPendingAction(newAction)
-                buildLanguagePlanForAction(newAction, DeterministicRouter.detectLanguage(text))
-                return@withContext
-            }
-
-            // Part A: Multi-turn action grounding ("organise my file" -> "download folder" -> "separate all music")
-            val slotOutcome = ActionGrounding.evaluateTurn(text, _pendingActionTask.value)
-            _pendingActionTask.value = slotOutcome.nextState
+            // 2b. Check explicit cancel for ActionTaskState too
+            val authNames = allFolders.map { it.displayName }
+            val slotOutcome = ActionGrounding.evaluateTurn(
+                rawInput = text,
+                currentState = _pendingActionTask.value,
+                authorizedFolderNames = authNames,
+            )
             if (slotOutcome.handled) {
+                _pendingActionTask.value = slotOutcome.nextState
                 if (slotOutcome.followUpPrompt != null) {
+                    // Check if owner already has a matching authorized folder — never loop needlessly
                     commandDao.insert(
                         CommandMessageEntity(
                             role = "ACTION_PLAN",
@@ -772,8 +778,34 @@ class GhostRepository(
                 }
             }
 
-            // Confidence-ordered router: HELP -> CAPABILITY -> MEMORY -> DETERMINISTIC -> CHAT -> CLARIFY
+            // 3-5. HELP / CAPABILITY / MEMORY (identity!) / DETERMINISTIC tools run BEFORE creating new actions
+            //      and NEVER get hijacked by an open pending task — park open pending task visibly!
             val decision = ChatRouter.classify(text)
+
+            // 6. New organize-music-by-language request (park any old open task visibly)
+            val langReq = if (decision.type !in setOf(ChatRouteType.HELP, ChatRouteType.CAPABILITY, ChatRouteType.MEMORY)) {
+                PendingActionMachine.parseOrganizeByLanguageRequest(text)
+            } else null
+            if (langReq != null) {
+                val (targetPath, categories, _) = langReq
+                val newAction = PendingAction(
+                    id = "pa_${System.currentTimeMillis()}",
+                    type = "organize_music_by_language",
+                    targetPath = targetPath,
+                    categories = categories,
+                    state = PendingActionState.NEEDS_AUTH,
+                )
+                persistPendingAction(newAction)
+                buildLanguagePlanForAction(newAction, DeterministicRouter.detectLanguage(text))
+                return@withContext
+            }
+
+            // When escaping an open pending task to Help/Memory/Deterministic/Chat, park it visibly (never drop silently!)
+            if (openPa != null && openPa.isOpen && !openPa.parked &&
+                decision.type in setOf(ChatRouteType.HELP, ChatRouteType.CAPABILITY, ChatRouteType.MEMORY, ChatRouteType.DETERMINISTIC, ChatRouteType.CHAT)
+            ) {
+                persistPendingAction(openPa.copy(parked = true))
+            }
 
             when (decision.type) {
                 ChatRouteType.HELP -> {
@@ -968,11 +1000,51 @@ class GhostRepository(
                 }
 
                 ChatRouteType.CHAT -> {
-                    if (model.status != ModelRuntimeStatus.READY_LOADED) {
+                    var activeModel = llmProvider.state.value
+                    var autoRecoveredNote = ""
+
+                    // Auto-reload when model is unloaded/errored so chat stays warm & friction-free
+                    if (activeModel.status != ModelRuntimeStatus.READY_LOADED &&
+                        activeModel.nativeLibraryLoaded &&
+                        activeModel.headerInfo?.isValid == true &&
+                        activeModel.status != ModelRuntimeStatus.GENERATING
+                    ) {
+                        _streamingChatMessage.value = CommandMessageEntity(
+                            id = -1L,
+                            role = "CHAT",
+                            title = "JARVIS // AUTO-LOADING MODEL",
+                            body = "Model was unloaded (${activeModel.status.label}). Reloading with proven config (${activeModel.diagConfig.shortLabel()})…",
+                            toolsUsed = "auto_reload",
+                            permissionLevel = PermissionLevel.L0_READ.code,
+                            truthLabel = TruthLabel.VERIFIED.code,
+                            engineLabel = "LOCAL GGUF · LOADING",
+                            sourceCitation = "keep-loaded auto-warm",
+                        )
+                        val reloadRes = llmProvider.loadModel()
+                        activeModel = llmProvider.state.value
+                        if (reloadRes.isFailure || activeModel.status != ModelRuntimeStatus.READY_LOADED) {
+                            _streamingChatMessage.value = null
+                            val errMsg = reloadRes.exceptionOrNull()?.message ?: activeModel.statusDetail
+                            commandDao.insert(
+                                CommandMessageEntity(
+                                    role = "CHAT",
+                                    title = "JARVIS // MODEL LOAD NEEDED",
+                                    body = "Auto-reload failed: $errMsg\nTap LOAD MODEL / RELOAD above. Deterministic commands (battery, torch, reminders, memory) still work instantly.",
+                                    toolsUsed = "model_not_loaded",
+                                    permissionLevel = PermissionLevel.L0_READ.code,
+                                    truthLabel = TruthLabel.DONT_KNOW.code,
+                                    engineLabel = "LOCAL GGUF · CHAT",
+                                    sourceCitation = "status=${activeModel.status.label}",
+                                )
+                            )
+                            return@withContext
+                        }
+                        autoRecoveredNote = " · auto-loaded"
+                    } else if (activeModel.status != ModelRuntimeStatus.READY_LOADED) {
                         val notLoadedReply = when (decision.language) {
                             "bn" -> "লোকাল মডেল এখনো লোড হয়নি, তাই সাধারণ চ্যাট করতে পারছি না। নিচের LOAD MODEL বাটনে ট্যাপ করুন। টর্চ, ব্যাটারি, রিমাইন্ডার ও মেমোরি কমান্ড মডেল ছাড়াই কাজ করে।"
                             "banglish" -> "Local model ekhono load hoyni, tai free chat korte parchi na. Nicher LOAD MODEL button e tap koro. Battery, torch, reminder, memory command model charai kaj kore."
-                            else -> "Local model isn't loaded yet, so I can't hold a free chat right now. Tap LOAD MODEL below — deterministic commands (battery, torch, reminders, memory) still work instantly."
+                            else -> "Local model isn't loaded yet, so I can't hold a free chat right now. Tap LOAD MODEL above — deterministic commands (battery, torch, reminders, memory) still work instantly."
                         }
                         commandDao.insert(
                             CommandMessageEntity(
@@ -983,7 +1055,7 @@ class GhostRepository(
                                 permissionLevel = PermissionLevel.L0_READ.code,
                                 truthLabel = TruthLabel.DONT_KNOW.code,
                                 engineLabel = "LOCAL GGUF · CHAT",
-                                sourceCitation = "model status: ${model.status.label}",
+                                sourceCitation = "model status: ${activeModel.status.label}",
                             )
                         )
                         return@withContext
@@ -996,7 +1068,7 @@ class GhostRepository(
                         userMessage = text,
                         history = recentHistory,
                         memories = memories,
-                        contextLength = model.contextLength,
+                        contextLength = activeModel.contextLength,
                         languageHint = decision.language,
                         voiceOn = !muted,
                     )
@@ -1006,7 +1078,6 @@ class GhostRepository(
                         "local conversation (not tool-verified)"
                     }
                     val trimPart = if (built.contextTrimmed) " · context trimmed" else ""
-                    val memNote = "$memPart$trimPart"
                     val streamHeader = CommandMessageEntity(
                         id = -1L,
                         role = "CHAT",
@@ -1016,7 +1087,7 @@ class GhostRepository(
                         permissionLevel = PermissionLevel.L0_READ.code,
                         truthLabel = TruthLabel.INFERENCE.code,
                         engineLabel = "LOCAL GGUF · CHAT",
-                        sourceCitation = memNote,
+                        sourceCitation = "$memPart$trimPart$autoRecoveredNote",
                         tokenCount = built.totalEstimatedTokens,
                     )
                     _pipelineStage.value = AgentPipelineStage.EXECUTE
@@ -1025,7 +1096,8 @@ class GhostRepository(
                     var speechTail = ""
                     var spokenFirstChunk = false
                     var spokeAnyUnsafeGuard = false
-                    val genResult = runCatching {
+
+                    suspend fun runStreamAttempt(): Result<Unit> = runCatching {
                         llmProvider.generateStream(
                             prompt = built.prompt,
                             maxTokens = ChatPromptBuilder.DEFAULT_MAX_REPLY_TOKENS,
@@ -1063,10 +1135,53 @@ class GhostRepository(
                                 }
                             }
                         }
-                    }.also {
-                        _streamingChatMessage.value = null
                     }
 
+                    var genResult = runStreamAttempt()
+
+                    // Automatic compute-graph (-13 / process_ubatch) recovery: clear KV + reload proven config + retry ONCE
+                    val firstErr = genResult.exceptionOrNull()?.message.orEmpty()
+                    val isComputeGraphFail = genResult.isFailure && sb.isBlank() && (
+                        firstErr.contains("code=-13", ignoreCase = true) ||
+                            firstErr.contains("COMPUTE_ERR", ignoreCase = true) ||
+                            firstErr.contains("process_ubatch", ignoreCase = true) ||
+                            firstErr.contains("Compute graph failed", ignoreCase = true)
+                        )
+                    if (isComputeGraphFail) {
+                        val provenCfg = LlamaDiagnosticConfig(
+                            contextLength = 1024,
+                            threads = 4,
+                            batchSize = 16,
+                            ubatchSize = 16,
+                            flashAttnMode = FlashAttnMode.AUTO,
+                        )
+                        _streamingChatMessage.value = streamHeader.copy(
+                            title = "JARVIS // RECOVERING ENGINE",
+                            body = "Compute graph error (-13) detected. Clearing KV cache, reloading proven config (${provenCfg.shortLabel()}), and retrying once…",
+                        )
+                        logEvent(
+                            AgentPipelineStage.EXECUTE,
+                            LogSeverity.WARN,
+                            PermissionLevel.L0_READ,
+                            "ENGINE_RECOVERY",
+                            "Auto-recovering from compute graph failure (-13) with ${provenCfg.shortLabel()}.",
+                            detail = firstErr,
+                        )
+                        val recRes = reloadModelWithDiagnosticConfig(provenCfg)
+                        if (recRes.isSuccess) {
+                            sb.clear()
+                            speechTail = ""
+                            spokenFirstChunk = false
+                            spokeAnyUnsafeGuard = false
+                            autoRecoveredNote = " · auto-recovered (-13)"
+                            genResult = runStreamAttempt()
+                        } else {
+                            autoRecoveredNote = " · recovery reload failed"
+                        }
+                    }
+
+                    _streamingChatMessage.value = null
+                    val memNote = "$memPart$trimPart$autoRecoveredNote"
                     val after = llmProvider.state.value
                     val replyText = sb.toString().trim()
                     val wasCancelled = after.genPhase == "CANCELLED"
@@ -1080,8 +1195,9 @@ class GhostRepository(
                         guardResult.flagged -> guardResult.safeBody
                         replyText.isNotBlank() && wasCancelled -> "$replyText\n[cancelled]"
                         replyText.isNotBlank() -> replyText
-                        genResult.isFailure -> "Chat generation stopped: ${genResult.exceptionOrNull()?.message ?: after.statusDetail}"
-                        else -> "I didn't generate a reply for that. Try rephrasing or tap LOAD MODEL / RELOAD."
+                        genResult.isFailure ->
+                            "Engine error after recovery attempt: ${genResult.exceptionOrNull()?.message ?: after.statusDetail}\nTap RELOAD MODEL in Brain header to reset native context. Deterministic commands still work."
+                        else -> "I didn't generate a reply for that. Try rephrasing or tap RELOAD MODEL."
                     }
                     val finalTruth = when {
                         guardResult.flagged -> TruthLabel.DONT_KNOW
@@ -2627,6 +2743,20 @@ class GhostRepository(
 
     fun auditionVoice(voiceName: String, sampleLang: String): String? =
         jarvis.voice.auditionVoice(voiceName, sampleLang)
+
+    suspend fun setVoiceVerdict(voiceName: String, verdict: String) {
+        preferences.setVoiceVerdict(voiceName, verdict)
+    }
+
+    suspend fun resetVoiceToJarvisDefaults() {
+        preferences.setVoicePrefs(
+            voiceEn = "",
+            voiceBn = "",
+            rate = SpeechTextSanitizer.DEFAULT_SPEECH_RATE,
+            pitch = SpeechTextSanitizer.DEFAULT_SPEECH_PITCH,
+        )
+        jarvis.voice.applyVoiceConfig("", "", SpeechTextSanitizer.DEFAULT_SPEECH_RATE, SpeechTextSanitizer.DEFAULT_SPEECH_PITCH)
+    }
 
     fun openSystemTtsSettings(): Boolean = jarvis.voice.openSystemTtsSettings()
 

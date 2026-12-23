@@ -151,9 +151,27 @@ fun ActivityScreen(
                                     backgroundColor = SurfacePanel,
                                 )
                             }
+                            Spacer(Modifier.height(4.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                SignalBadge(text = op.operationType, color = SignalCyan, backgroundColor = SurfacePanel)
+                                SignalBadge(
+                                    text = if (op.canRollback && op.status == "EXECUTED") "UNDOABLE" else if (op.status == "EXECUTED") "NO UNDO" else op.permissionLevel,
+                                    color = if (op.canRollback && op.status == "EXECUTED") SignalGreen else GlyphDim,
+                                    backgroundColor = SurfacePanel,
+                                )
+                                Text(
+                                    text = Formatters.shortTime(op.resolvedAt ?: op.createdAt),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = GlyphDim,
+                                )
+                            }
+                            if (op.rationale.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(op.rationale, style = MaterialTheme.typography.labelSmall, color = GlyphWhite)
+                            }
                             op.executionResult?.let {
                                 Spacer(Modifier.height(4.dp))
-                                Text(it, style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
+                                Text("Receipt: $it", style = MaterialTheme.typography.bodySmall, color = GlyphGrey)
                             }
                             if (op.canRollback && op.status == "EXECUTED") {
                                 Spacer(Modifier.height(8.dp))

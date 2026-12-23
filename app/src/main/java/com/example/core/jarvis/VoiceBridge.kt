@@ -138,10 +138,13 @@ class VoiceBridge(private val context: Context) : TextToSpeech.OnInitListener {
                     isNetworkRequired = isNet,
                     qualityLabel = qLabel,
                     qualityScore = qScore,
+                    genderLabel = SpeechTextSanitizer.classifyVoiceGender(v.name),
                 )
             }
             .sortedWith(
                 compareByDescending<TtsVoiceInfo> { !it.isNetworkRequired }
+                    .thenByDescending { it.genderLabel == "MALE" }
+                    .thenByDescending { it.localeTag.equals("en-GB", ignoreCase = true) }
                     .thenByDescending { it.qualityScore }
                     .thenBy { it.localeTag }
                     .thenBy { it.name }
@@ -224,11 +227,13 @@ class VoiceBridge(private val context: Context) : TextToSpeech.OnInitListener {
             rawVoices.firstOrNull { it.name == wantedName }
         } else {
             val langPrefix = if (isBangla) "bn" else "en"
-            // Prefer offline HIGH-quality voice first
+            // Prefer: OFFLINE -> MALE -> en-GB (for Jarvis) -> HIGH quality
             rawVoices
                 .filter { it.locale?.language?.equals(langPrefix, ignoreCase = true) == true }
                 .sortedWith(
                     compareByDescending<Voice> { !it.isNetworkConnectionRequired }
+                        .thenByDescending { SpeechTextSanitizer.classifyVoiceGender(it.name) == "MALE" }
+                        .thenByDescending { !isBangla && it.locale?.toLanguageTag().equals("en-GB", ignoreCase = true) }
                         .thenByDescending { v ->
                             SpeechTextSanitizer.classifyVoiceQuality(v.name, v.quality, v.isNetworkConnectionRequired).second
                         }
@@ -241,7 +246,7 @@ class VoiceBridge(private val context: Context) : TextToSpeech.OnInitListener {
         } else if (isBangla && banglaTtsAvailable) {
             runCatching { engine.language = Locale.forLanguageTag("bn-BD") }
         } else {
-            runCatching { engine.language = Locale.US }
+            runCatching { engine.language = Locale.UK }
         }
         engine.setSpeechRate(speechRate)
         engine.setPitch(speechPitch)
@@ -267,27 +272,32 @@ class VoiceBridge(private val context: Context) : TextToSpeech.OnInitListener {
         )
         if (clean.isBlank()) return
 
-        val isBangla = SpeechTextSanitizer.isBanglaText(clean) || language == "bn"
-        applyVoiceForLanguage(isBangla = isBangla && banglaTtsAvailable)
+        // Split mixed Bangla + English runs so Bengali script never goes silently to English phonemes
+        val runs = SpeechTextSanitizer.splitByScript(clean)
+            .filter { (_, isBn) -> !isBn || banglaTtsAvailable }
+        if (runs.isEmpty()) return
 
-        val sentences = SpeechTextSanitizer.splitIntoSentences(clean).ifEmpty { listOf(clean) }
         val baseId = "ghost_${++streamUtteranceCounter}"
         _ttsSpeaking.value = true
-
-        sentences.forEachIndexed { idx, sentence ->
-            val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            // Subtle natural pitch inflection on questions vs statements
-            val pitchOffset = when {
-                sentence.endsWith("?") -> 0.04f
-                idx % 2 == 1 -> -0.02f
-                else -> 0f
-            }
-            engine.setPitch((speechPitch + pitchOffset).coerceIn(0.75f, 1.35f))
-            val isLast = idx == sentences.lastIndex
-            val uttId = if (isLast) "${baseId}_${idx}_end" else "${baseId}_$idx"
-            engine.speak(sentence, mode, null, uttId)
-            if (!isLast) {
-                engine.playSilentUtterance(190L, TextToSpeech.QUEUE_ADD, "${baseId}_pause_$idx")
+        var uttIdx = 0
+        runs.forEachIndexed { runIdx, (runText, isBnRun) ->
+            val sentences = SpeechTextSanitizer.splitIntoSentences(runText).ifEmpty { listOf(runText) }
+            sentences.forEachIndexed { sIdx, sentence ->
+                applyVoiceForLanguage(isBangla = isBnRun)
+                val mode = if (uttIdx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                val pitchOffset = when {
+                    sentence.endsWith("?") -> 0.03f
+                    uttIdx % 2 == 1 -> -0.02f
+                    else -> 0f
+                }
+                engine.setPitch((speechPitch + pitchOffset).coerceIn(0.75f, 1.35f))
+                val isLast = runIdx == runs.lastIndex && sIdx == sentences.lastIndex
+                val uttId = if (isLast) "${baseId}_${uttIdx}_end" else "${baseId}_$uttIdx"
+                engine.speak(sentence, mode, null, uttId)
+                if (!isLast) {
+                    engine.playSilentUtterance(170L, TextToSpeech.QUEUE_ADD, "${baseId}_pause_$uttIdx")
+                }
+                uttIdx++
             }
         }
     }
@@ -336,9 +346,9 @@ class VoiceBridge(private val context: Context) : TextToSpeech.OnInitListener {
         engine.setSpeechRate(speechRate)
         engine.setPitch(speechPitch)
         val sample = if (sampleLang == "bn") {
-            "নমস্কার, আমি জার্ভিস। আপনার লোকাল অ্যাসিস্ট্যান্ট প্রস্তুত।"
+            SpeechTextSanitizer.JARVIS_AUDITION_BN
         } else {
-            "Hey, I'm Jarvis. Everything stays offline right here on your phone."
+            SpeechTextSanitizer.JARVIS_AUDITION_EN
         }
         _ttsSpeaking.value = true
         engine.speak(sample, TextToSpeech.QUEUE_FLUSH, null, "ghost_audition")

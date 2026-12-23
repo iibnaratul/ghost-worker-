@@ -531,6 +531,7 @@ class SafFileScanner(private val context: Context) {
                     totalWastedBytes = size * (group.size - 1),
                     fileNames = group.map { it.name },
                     fileIds = group.map { it.id },
+                    filePaths = group.map { it.relativePath.ifBlank { it.name } },
                 )
             }
             .sortedByDescending { it.totalWastedBytes }

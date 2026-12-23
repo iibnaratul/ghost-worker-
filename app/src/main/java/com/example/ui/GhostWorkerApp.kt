@@ -468,6 +468,7 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onPickModel = { modelPicker.launch(arrayOf("*/*")) },
                                     onOpenModelSetup = { viewModel.openModelSetup() },
                                     onLoadModel = { viewModel.loadModel() },
+                                    onReloadModel = { viewModel.reloadModelWithConfig(modelState.diagConfig) },
                                     onUnloadModel = { viewModel.unloadModel() },
                                     onCancelInference = { viewModel.cancelInference() },
                                     onSubmitCommand = { viewModel.submitCommand(it) },
@@ -553,6 +554,8 @@ fun GhostWorkerApp(viewModel: GhostViewModel) {
                                     onStopSpeaking = { viewModel.stopSpeaking() },
                                     onUpdateVoicePrefs = { en, bn, rate, pitch, loc -> viewModel.updateVoicePrefs(en, bn, rate, pitch, loc) },
                                     onAuditionVoice = { name, lang -> viewModel.auditionVoice(name, lang) },
+                                    onSetVoiceVerdict = { name, verdict -> viewModel.setVoiceVerdict(name, verdict) },
+                                    onResetVoiceDefaults = { viewModel.resetVoiceDefaults() },
                                     onOpenSystemTtsSettings = { viewModel.openSystemTtsSettings() },
                                 )
                             }

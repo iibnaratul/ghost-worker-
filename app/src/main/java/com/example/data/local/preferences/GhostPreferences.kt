@@ -31,7 +31,8 @@ data class GhostUserPrefs(
     val ttsVoiceNameEn: String = "",
     val ttsVoiceNameBn: String = "",
     val ttsRate: Float = 0.95f,
-    val ttsPitch: Float = 1.0f,
+    val ttsPitch: Float = 0.85f,
+    val ttsVoiceVerdictsCsv: String = "", // e.g. "en-gb-x-rjs-local=LIKE,en-us-x-sfg=ROBOTIC"
     val sttLocaleMode: String = "auto", // auto, en-US, bn-BD
     val experimentalWakeWord: Boolean = false,
     val lastBackupAt: Long? = null,
@@ -60,6 +61,7 @@ class GhostPreferences(private val context: Context) {
         val TTS_VOICE_BN = stringPreferencesKey("tts_voice_bn")
         val TTS_RATE = androidx.datastore.preferences.core.floatPreferencesKey("tts_rate")
         val TTS_PITCH = androidx.datastore.preferences.core.floatPreferencesKey("tts_pitch")
+        val TTS_VOICE_VERDICTS = stringPreferencesKey("tts_voice_verdicts")
         val STT_LOCALE = stringPreferencesKey("stt_locale_mode")
         val EXP_WAKE_WORD = booleanPreferencesKey("exp_wake_word")
         val LAST_BACKUP_AT = longPreferencesKey("last_backup_at")
@@ -87,7 +89,8 @@ class GhostPreferences(private val context: Context) {
             ttsVoiceNameEn = p[Keys.TTS_VOICE_EN] ?: "",
             ttsVoiceNameBn = p[Keys.TTS_VOICE_BN] ?: "",
             ttsRate = p[Keys.TTS_RATE] ?: 0.95f,
-            ttsPitch = p[Keys.TTS_PITCH] ?: 1.0f,
+            ttsPitch = p[Keys.TTS_PITCH] ?: 0.85f,
+            ttsVoiceVerdictsCsv = p[Keys.TTS_VOICE_VERDICTS] ?: "",
             sttLocaleMode = p[Keys.STT_LOCALE] ?: "auto",
             experimentalWakeWord = p[Keys.EXP_WAKE_WORD] ?: false,
             lastBackupAt = p[Keys.LAST_BACKUP_AT],
@@ -189,10 +192,32 @@ class GhostPreferences(private val context: Context) {
         }
     }
 
+    suspend fun setVoiceVerdict(voiceName: String, verdict: String) {
+        if (voiceName.isBlank()) return
+        context.ghostDataStore.edit { p ->
+            val current = parseVoiceVerdicts(p[Keys.TTS_VOICE_VERDICTS].orEmpty()).toMutableMap()
+            current[voiceName.replace(",", "_").replace("=", "_")] = verdict
+            p[Keys.TTS_VOICE_VERDICTS] = current.entries.joinToString(",") { "${it.key}=${it.value}" }
+        }
+    }
+
     suspend fun setPendingActionRaw(raw: String) {
         context.ghostDataStore.edit { p ->
             if (raw.isBlank()) p.remove(Keys.PENDING_ACTION_RAW)
             else p[Keys.PENDING_ACTION_RAW] = raw
+        }
+    }
+
+    companion object {
+        fun parseVoiceVerdicts(csv: String): Map<String, String> {
+            if (csv.isBlank()) return emptyMap()
+            return csv.split(',')
+                .mapNotNull { entry ->
+                    val idx = entry.indexOf('=')
+                    if (idx <= 0) null
+                    else entry.substring(0, idx).trim() to entry.substring(idx + 1).trim()
+                }
+                .toMap()
         }
     }
 }

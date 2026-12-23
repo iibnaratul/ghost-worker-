@@ -362,7 +362,7 @@ fun HomeScreen(
                     label = "COMPLETED",
                     value = executedCount.toString().padStart(2, '0'),
                     valueColor = if (executedCount > 0) SignalGreen else GlyphWhite,
-                    subtext = "$duplicateCount dup cluster(s)",
+                    subtext = if (duplicateCount > 0) "receipts in LOG · $duplicateCount dup cluster(s)" else "receipts in LOG (0 dups)",
                     modifier = Modifier.weight(1f),
                     onClick = { onNavigate(GhostTab.ACTIVITY) },
                 )

@@ -872,6 +872,20 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
         }
     }
 
+    fun setVoiceVerdict(voiceName: String, verdict: String) {
+        viewModelScope.launch {
+            repo.setVoiceVerdict(voiceName, verdict)
+            emitToast("Saved voice verdict: $verdict")
+        }
+    }
+
+    fun resetVoiceDefaults() {
+        viewModelScope.launch {
+            repo.resetVoiceToJarvisDefaults()
+            emitToast("Reset to Jarvis male default (en-GB preferred · pitch 0.85 · rate 0.95).")
+        }
+    }
+
     fun openSystemTtsSettings() {
         val ok = repo.openSystemTtsSettings()
         if (!ok) emitToast("Could not open Android TTS Settings on this device.")

@@ -54,6 +54,8 @@ object ActionGrounding {
     )
 
     private val folderHints = mapOf(
+        "snaptube audio" to "snaptube/snaptube audio",
+        "snaptube" to "snaptube",
         "downloads" to "Downloads",
         "download" to "Downloads",
         "ডাউনলোড" to "Downloads",
@@ -90,6 +92,7 @@ object ActionGrounding {
         rawInput: String,
         currentState: ActionTaskState,
         nowMs: Long = System.currentTimeMillis(),
+        authorizedFolderNames: List<String> = emptyList(),
     ): ActionPlanSlotOutcome {
         val text = rawInput.trim()
         if (text.isBlank()) return ActionPlanSlotOutcome(handled = false)
@@ -117,8 +120,12 @@ object ActionGrounding {
             )
         }
 
-        // Do not hijack explicit capability/help questions or pure greetings
-        if (CapabilityRegistry.matchQuestion(text) != null) {
+        // Never hijack HELP, CAPABILITY, MEMORY/identity, or high-confidence DETERMINISTIC routes!
+        val chatPeek = ChatRouter.classify(text)
+        if (chatPeek.type in setOf(ChatRouteType.HELP, ChatRouteType.CAPABILITY, ChatRouteType.MEMORY)) {
+            return ActionPlanSlotOutcome(handled = false, nextState = activeState, language = lang)
+        }
+        if (chatPeek.type == ChatRouteType.DETERMINISTIC && chatPeek.deterministicRoute != null) {
             return ActionPlanSlotOutcome(handled = false, nextState = activeState, language = lang)
         }
 
@@ -126,18 +133,20 @@ object ActionGrounding {
             if (v.any { it.code >= 128 }) lower.contains(v)
             else Regex("\\b${Regex.escape(v)}\\b").containsMatchIn(lower)
         }
-        val detectedFolder = detectFolderHint(lower, text)
+        val detectedAuthFolder = detectAuthorizedFolderMatch(lower, authorizedFolderNames)
+        val detectedFolder = detectedAuthFolder ?: detectFolderHint(lower, text)
         val detectedCategory = detectCategoryHint(lower, text)
 
         // Ignore "music" alone as a folder hint when user says "separate all music"
-        val cleanFolder = if (detectedFolder == "Music" && detectedCategory == FileCategory.AUDIO) {
+        val cleanFolder = if (detectedFolder.equals("Music", ignoreCase = true) && detectedCategory == FileCategory.AUDIO && detectedAuthFolder == null) {
             null
         } else {
             detectedFolder
         }
 
         val shouldActivate = hasOrganizeVerb && (
-            containsAny(lower, "file", "files", "folder", "download", "downloads", "music", "audio", "song", "photo", "image", "video", "pdf", "doc", "ফাইল", "ফোল্ডার", "ডাউনলোড", "গান", "ছবি", "ভিডিও")
+            detectedAuthFolder != null ||
+                containsAny(lower, "file", "files", "folder", "download", "downloads", "snaptube", "music", "audio", "song", "photo", "image", "video", "pdf", "doc", "ফাইল", "ফোল্ডার", "ডাউনলোড", "গান", "ছবি", "ভিডিও")
                 || activeState.isActive
             )
 
@@ -145,11 +154,9 @@ object ActionGrounding {
             return ActionPlanSlotOutcome(handled = false, nextState = ActionTaskState(), language = lang)
         }
 
-        // Allow unrelated chat questions to escape an active slot if user supplies no folder, no category, and no organize verb
+        // Escape active slot immediately for greetings, smalltalk, identity questions, or ANY input supplying zero new slot info!
         if (activeState.isActive && !hasOrganizeVerb && cleanFolder == null && detectedCategory == null) {
-            if (lower.endsWith("?") || lower.split(Regex("\\s+")).size >= 5) {
-                return ActionPlanSlotOutcome(handled = false, nextState = ActionTaskState(), language = lang)
-            }
+            return ActionPlanSlotOutcome(handled = false, nextState = activeState, language = lang)
         }
 
         val mergedFolder = cleanFolder ?: activeState.folderHint
@@ -238,10 +245,24 @@ object ActionGrounding {
         return ActionClaimGuardResult(flagged = false, safeBody = replyText)
     }
 
+    private fun detectAuthorizedFolderMatch(lower: String, authorizedFolderNames: List<String>): String? {
+        if (authorizedFolderNames.isEmpty()) return null
+        val normInput = lower.replace(Regex("[!?.,।]+$"), "").trim()
+        return authorizedFolderNames
+            .filter { it.isNotBlank() && it.trim().length >= 3 }
+            .sortedByDescending { it.length }
+            .firstOrNull { rawName ->
+                val n = rawName.trim().lowercase(Locale.US)
+                normInput == n || normInput.contains(n) || (n.length >= 5 && n.contains(normInput) && normInput.length >= 4)
+            }
+    }
+
     private fun detectFolderHint(lower: String, raw: String): String? {
         for ((k, v) in folderHints) {
             if (k.any { it.code >= 128 }) {
                 if (raw.contains(k)) return v
+            } else if (k.contains(' ')) {
+                if (lower.contains(k)) return v
             } else if (Regex("\\b${Regex.escape(k)}\\b").containsMatchIn(lower)) {
                 return v
             }
