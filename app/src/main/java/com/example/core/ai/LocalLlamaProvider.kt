@@ -495,7 +495,14 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
         }
     }
 
-    override fun generateStream(prompt: String, maxTokens: Int, temperature: Float): Flow<String> =
+    override fun generateStream(
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        useChatTemplate: Boolean,
+    ): Flow<String> =
         callbackFlow {
             val handle = nativeHandle
             if (!LlamaNativeBridge.isNativeLoaded || handle < 1L) {
@@ -503,36 +510,55 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 return@callbackFlow
             }
             val start = System.currentTimeMillis()
-            val tokenCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val ktRecvCount = java.util.concurrent.atomic.AtomicInteger(0)
             val firstTokenMs = java.util.concurrent.atomic.AtomicLong(-1L)
-            val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+            val lastTokenAtMs = java.util.concurrent.atomic.AtomicLong(start)
+            val timeoutReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
             _state.value = _state.value.copy(
                 status = ModelRuntimeStatus.GENERATING,
                 genPhase = "STARTING",
                 genTokenCount = 0,
+                genJniEmits = 0,
+                genKtReceived = 0,
                 genElapsedMs = 0L,
                 lastTtftMs = -1L,
+                lastTemplateMode = if (useChatTemplate) "pending-chat" else "raw-completion",
+                lastSamplerSummary = if (temperature <= 0.001f) "greedy(temp=0.0)" else "top_k=$topK,top_p=$topP,temp=$temperature",
+                lastStopIdsSummary = "",
             )
 
-            // Parallel watchdog + live progress poller (lock-free atomic reads in C++)
+            // Parallel watchdog + live progress poller (reads atomics + short meta mutex only; zero deadlock)
             val watchdogJob = CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
                 while (true) {
-                    kotlinx.coroutines.delay(250L)
-                    val elapsed = System.currentTimeMillis() - start
+                    kotlinx.coroutines.delay(200L)
+                    val now = System.currentTimeMillis()
+                    val elapsed = now - start
                     val stats = runCatching {
                         LlamaNativeBridge.parseGenStats(LlamaNativeBridge.nativeGetGenStats(handle))
                     }.getOrDefault(LlamaNativeBridge.GenStats())
-                    val count = maxOf(tokenCount.get(), stats.tokens)
+                    val ktCount = ktRecvCount.get()
+                    val sampledCount = maxOf(ktCount, stats.tokens)
                     val ttft = if (firstTokenMs.get() >= 0L) firstTokenMs.get() else stats.ttftMs
                     _state.value = _state.value.copy(
                         genPhase = stats.phase,
-                        genTokenCount = count,
+                        genTokenCount = sampledCount,
+                        genJniEmits = stats.jniEmits,
+                        genKtReceived = ktCount,
                         genElapsedMs = elapsed,
                         lastTtftMs = ttft,
+                        lastTemplateMode = stats.templateMode.ifBlank { _state.value.lastTemplateMode },
+                        lastSamplerSummary = stats.samplerSummary.ifBlank { _state.value.lastSamplerSummary },
+                        lastStopIdsSummary = stats.stopIdsSummary.ifBlank { _state.value.lastStopIdsSummary },
                     )
-                    if (count == 0 && elapsed >= TTFT_TIMEOUT_MS) {
-                        timedOut.set(true)
+                    if (sampledCount == 0 && elapsed >= TTFT_TIMEOUT_MS) {
+                        timeoutReason.set("TTFT")
+                        runCatching { LlamaNativeBridge.nativeCancel(handle) }
+                        break
+                    }
+                    val sinceLastMs = now - lastTokenAtMs.get()
+                    if (sampledCount > 0 && sinceLastMs >= STALL_TIMEOUT_MS && stats.lastTokenAgoMs >= STALL_TIMEOUT_MS) {
+                        timeoutReason.set("STALL")
                         runCatching { LlamaNativeBridge.nativeCancel(handle) }
                         break
                     }
@@ -540,46 +566,72 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
             }
 
             try {
-                val result = LlamaNativeBridge.nativeGenerateStream(
+                val result = LlamaNativeBridge.nativeGenerateStreamEx(
                     handle = handle,
                     prompt = prompt,
                     maxTokens = maxTokens,
                     temperature = temperature,
+                    topP = topP,
+                    topK = topK,
+                    useChatTemplate = useChatTemplate,
                     callback = object : LlamaNativeBridge.TokenCallback {
                         override fun onToken(piece: String) {
-                            val n = tokenCount.incrementAndGet()
+                            val now = System.currentTimeMillis()
+                            val n = ktRecvCount.incrementAndGet()
+                            lastTokenAtMs.set(now)
                             if (n == 1) {
-                                firstTokenMs.compareAndSet(-1L, System.currentTimeMillis() - start)
+                                firstTokenMs.compareAndSet(-1L, now - start)
                             }
                             trySend(piece)
                         }
                     },
                 )
                 watchdogJob.cancel()
+                val finalStats = runCatching {
+                    LlamaNativeBridge.parseGenStats(LlamaNativeBridge.nativeGetGenStats(handle))
+                }.getOrDefault(LlamaNativeBridge.GenStats())
                 val logs = readNativeLogsSafe()
                 val totalElapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                val finalCount = tokenCount.get()
-                val finalTtft = firstTokenMs.get()
+                val finalKt = ktRecvCount.get()
+                val finalSampled = maxOf(finalKt, finalStats.tokens)
+                val finalEmits = finalStats.jniEmits
+                val finalTtft = if (firstTokenMs.get() >= 0L) firstTokenMs.get() else finalStats.ttftMs
+                val timeoutKind = timeoutReason.get()
 
-                if (timedOut.get() || result == LlamaNativeBridge.ERR_ABORTED.toInt()) {
-                    val lastPhase = _state.value.genPhase
-                    val (en, bn) = if (timedOut.get()) {
-                        "Timed out waiting for first token after ${TTFT_TIMEOUT_MS / 1000}s (phase=$lastPhase). See native log below." to
-                            "${TTFT_TIMEOUT_MS / 1000} সেকেন্ডে প্রথম টোকেন আসেনি (ফেজ=$lastPhase)। নিচের নেটিভ লগ দেখুন।"
-                    } else {
-                        "Generation cancelled by user (phase=$lastPhase, tokens=$finalCount)." to
-                            "ব্যবহারকারী জেনারেশন বাতিল করেছেন (টোকেন=$finalCount)।"
+                if (timeoutKind != null || result == LlamaNativeBridge.ERR_ABORTED.toInt()) {
+                    val lastPhase = finalStats.phase.ifBlank { _state.value.genPhase }
+                    val (en, bn) = when (timeoutKind) {
+                        "TTFT" ->
+                            "Timed out waiting for first token after ${TTFT_TIMEOUT_MS / 1000}s (last stage=$lastPhase). See native log below." to
+                                "${TTFT_TIMEOUT_MS / 1000} সেকেন্ডে প্রথম টোকেন আসেনি (শেষ ধাপ=$lastPhase)। নিচের নেটিভ লগ দেখুন।"
+                        "STALL" ->
+                            "Generation stalled mid-stream for ${STALL_TIMEOUT_MS / 1000}s (last stage=$lastPhase, sampled=$finalSampled, kt=$finalKt)." to
+                                "${STALL_TIMEOUT_MS / 1000} সেকেন্ড ধরে কোনো নতুন টোকেন আসেনি (ধাপ=$lastPhase, টোকেন=$finalSampled)।"
+                        else ->
+                            "Generation cancelled by user (stage=$lastPhase, sampled=$finalSampled, jni=$finalEmits, kt=$finalKt)." to
+                                "ব্যবহারকারী জেনারেশন বাতিল করেছেন (টোকেন=$finalSampled)।"
                     }
+                    val isTimeout = timeoutKind != null
                     _state.value = _state.value.copy(
-                        status = if (timedOut.get()) ModelRuntimeStatus.ERROR else ModelRuntimeStatus.READY_LOADED,
-                        genPhase = if (timedOut.get()) "TIMEOUT" else "CANCELLED",
+                        status = if (isTimeout) ModelRuntimeStatus.ERROR else ModelRuntimeStatus.READY_LOADED,
+                        genPhase = when (timeoutKind) {
+                            "TTFT" -> "TIMEOUT_TTFT"
+                            "STALL" -> "TIMEOUT_STALL"
+                            else -> "CANCELLED"
+                        },
                         genElapsedMs = totalElapsed,
-                        genTokenCount = finalCount,
+                        genTokenCount = finalSampled,
+                        genJniEmits = finalEmits,
+                        genKtReceived = finalKt,
+                        lastTtftMs = finalTtft,
+                        lastTemplateMode = finalStats.templateMode,
+                        lastSamplerSummary = finalStats.samplerSummary,
+                        lastStopIdsSummary = finalStats.stopIdsSummary,
                         statusDetail = en,
                         statusDetailBn = bn,
                         nativeLogTail = logs,
                     )
-                    if (timedOut.get()) {
+                    if (isTimeout) {
                         close(IllegalStateException(en))
                     } else {
                         close()
@@ -588,16 +640,31 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                 }
 
                 if (result < 0) {
+                    val lastPhase = finalStats.phase.ifBlank { _state.value.genPhase }
                     val (en, bn) = when (result) {
-                        -3 -> "Prompt exceeded context window (${_state.value.contextLength} tokens)." to "প্রম্পট কনটেক্সট সীমা অতিক্রম করেছে।"
-                        -2 -> "Out of memory initializing sampler or batch." to "স্যাম্পলার বা ব্যাচ তৈরিতে মেমোরি শেষ (OOM)।"
-                        -6 -> "Invalid native session handle ($handle). Reload model." to "অবৈধ নেটিভ সেশন হ্যান্ডেল ($handle)। পুনরায় লোড করুন।"
-                        else -> "Inference failed (native code $result). See native log below." to "ইনফারেন্স ব্যর্থ হয়েছে (কোড $result)। নিচের লগ দেখুন।"
+                        -3 -> "Prompt exceeded context window (${_state.value.contextLength} tokens, stage=$lastPhase, code=-3)." to
+                            "প্রম্পট কনটেক্সট সীমা (${_state.value.contextLength} টোকেন) অতিক্রম করেছে (কোড=-3)।"
+                        -2 -> "Out of memory initializing sampler or batch (code=-2)." to
+                            "স্যাম্পলার বা ব্যাচ তৈরিতে মেমোরি শেষ (OOM, কোড=-2)।"
+                        -4 -> "Tokenization or llama_process failed (stage=$lastPhase, code=-4). See native log below." to
+                            "টোকেনাইজ বা প্রসেস ব্যর্থ হয়েছে (ধাপ=$lastPhase, কোড=-4)।"
+                        -5 -> "Missing JNI TokenCallback method (code=-5)." to
+                            "JNI কলব্যাক মেথড পাওয়া যায়নি (কোড=-5)।"
+                        -6 -> "Invalid native session handle ($handle, code=-6). Reload model." to
+                            "অবৈধ নেটিভ সেশন হ্যান্ডেল ($handle, কোড=-6)। পুনরায় লোড করুন।"
+                        else -> "Inference failed (native code $result, stage=$lastPhase). See native log below." to
+                            "ইনফারেন্স ব্যর্থ হয়েছে (কোড $result, ধাপ=$lastPhase)। নিচের লগ দেখুন।"
                     }
                     _state.value = _state.value.copy(
                         status = if (result == -2) ModelRuntimeStatus.OUT_OF_MEMORY else ModelRuntimeStatus.ERROR,
-                        genPhase = "ERROR",
+                        genPhase = "ERROR_$result",
                         genElapsedMs = totalElapsed,
+                        genTokenCount = finalSampled,
+                        genJniEmits = finalEmits,
+                        genKtReceived = finalKt,
+                        lastTemplateMode = finalStats.templateMode,
+                        lastSamplerSummary = finalStats.samplerSummary,
+                        lastStopIdsSummary = finalStats.stopIdsSummary,
                         statusDetail = en,
                         statusDetailBn = bn,
                         nativeLogTail = logs,
@@ -606,13 +673,21 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
                     return@callbackFlow
                 }
                 val elapsedSec = totalElapsed / 1000f
+                val tps = if (finalSampled > 0) finalSampled / elapsedSec else 0f
                 _state.value = _state.value.copy(
                     status = ModelRuntimeStatus.READY_LOADED,
                     genPhase = "DONE",
-                    genTokenCount = finalCount,
+                    genTokenCount = finalSampled,
+                    genJniEmits = finalEmits,
+                    genKtReceived = finalKt,
                     genElapsedMs = totalElapsed,
                     lastTtftMs = finalTtft,
-                    lastTokensPerSec = if (finalCount > 0) finalCount / elapsedSec else 0f,
+                    lastTokensPerSec = tps,
+                    lastTemplateMode = finalStats.templateMode,
+                    lastSamplerSummary = finalStats.samplerSummary,
+                    lastStopIdsSummary = finalStats.stopIdsSummary,
+                    statusDetail = "Done: $finalSampled tok (jni=$finalEmits, kt=$finalKt) · ${String.format(java.util.Locale.US, "%.1f", tps)} tok/s · TTFT ${if (finalTtft >= 0) "${finalTtft}ms" else "—"}",
+                    statusDetailBn = "সম্পন্ন: $finalSampled টোকেন · ${String.format(java.util.Locale.US, "%.1f", tps)} tok/s",
                     nativeLogTail = logs,
                 )
                 close()
@@ -647,6 +722,7 @@ class LocalLlamaProvider(private val context: Context) : LocalLlmProvider {
 
     companion object {
         const val TTFT_TIMEOUT_MS = 30_000L
+        const val STALL_TIMEOUT_MS = 15_000L
 
         /** Conservative RAM estimate: GGUF file size + KV cache overhead (~256KB per ctx token). */
         fun estimateRamBytes(fileSizeBytes: Long, contextLength: Int): Long {

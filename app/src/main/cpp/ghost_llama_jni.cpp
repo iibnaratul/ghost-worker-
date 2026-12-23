@@ -87,12 +87,17 @@ struct GhostSession {
     uint32_t n_ctx = 1024;
 #endif
     std::string load_mode = "unknown";
+    std::mutex meta_mutex;
     std::string chat_template_mode = "none";
+    std::string sampler_summary = "none";
+    std::string stop_ids_summary = "none";
     std::atomic<bool> cancel_requested{false};
     std::atomic<int> gen_phase{PHASE_IDLE};
     std::atomic<int> gen_tokens{0};
+    std::atomic<int> gen_jni_emits{0};
     std::atomic<int64_t> gen_start_ms{0};
     std::atomic<int64_t> gen_ttft_ms{-1};
+    std::atomic<int64_t> gen_last_tok_ms{0};
     std::mutex mutex;
 };
 
@@ -143,6 +148,104 @@ std::string get_log_ring_joined() {
         out += g_log_ring[i];
     }
     return out;
+}
+
+void set_session_meta(GhostSession* session, const std::string& tmpl, const std::string& sampler, const std::string& stops) {
+    std::lock_guard<std::mutex> lock(session->meta_mutex);
+    session->chat_template_mode = tmpl;
+    session->sampler_summary = sampler;
+    session->stop_ids_summary = stops;
+}
+
+void log_stage(int64_t t_start, const char* level, const std::string& msg) {
+    const int64_t dt = (t_start > 0) ? (now_ms() - t_start) : 0;
+    const std::string line = "[+" + std::to_string(dt) + "ms] " + msg;
+    push_log_line(level, line.c_str());
+    LOGI("%s", line.c_str());
+}
+
+std::string sanitize_mutf8(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    const size_t n = in.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c0 = static_cast<unsigned char>(in[i]);
+        if (c0 == 0x00) {
+            out.push_back(' ');
+            i++;
+        } else if (c0 < 0x80) {
+            out.push_back(static_cast<char>(c0));
+            i++;
+        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < n && (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80) {
+            out.push_back(in[i]);
+            out.push_back(in[i + 1]);
+            i += 2;
+        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < n &&
+                   (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(in[i + 2]) & 0xC0) == 0x80) {
+            out.push_back(in[i]);
+            out.push_back(in[i + 1]);
+            out.push_back(in[i + 2]);
+            i += 3;
+        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < n &&
+                   (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(in[i + 2]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(in[i + 3]) & 0xC0) == 0x80) {
+            // 4-byte UTF-8 is rejected by Android ART NewStringUTF (Modified UTF-8).
+            out.push_back('?');
+            i += 4;
+        } else {
+            out.push_back('?');
+            i++;
+        }
+    }
+    return out;
+}
+
+std::string escape_preview(const std::string& s, size_t max_chars = 96) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_chars));
+    for (size_t i = 0; i < s.size() && out.size() < max_chars; ++i) {
+        char c = s[i];
+        if (c == '\n') out += "\\n";
+        else if (c == '\r') continue;
+        else out.push_back(c);
+    }
+    out = sanitize_mutf8(out);
+    if (s.size() > max_chars) out += "...";
+    return out;
+}
+
+// Emits UTF-8 bytes directly via onTokenBytes([B)V when available (safe for 4-byte UTF-8 emojis
+// and multi-byte Bangla text without Android ART Modified-UTF-8 CheckJNI issues).
+bool emit_utf8_to_kotlin(
+        JNIEnv* env,
+        jobject callback,
+        jmethodID on_token_bytes,
+        jmethodID on_token_str,
+        const std::string& emit) {
+    if (emit.empty()) return true;
+    if (on_token_bytes) {
+        const jsize len = static_cast<jsize>(emit.size());
+        jbyteArray arr = env->NewByteArray(len);
+        if (!arr) return false;
+        env->SetByteArrayRegion(arr, 0, len, reinterpret_cast<const jbyte*>(emit.data()));
+        env->CallVoidMethod(callback, on_token_bytes, arr);
+        env->DeleteLocalRef(arr);
+    } else if (on_token_str) {
+        jstring jstr = env->NewStringUTF(emit.c_str());
+        if (!jstr) return false;
+        env->CallVoidMethod(callback, on_token_str, jstr);
+        env->DeleteLocalRef(jstr);
+    } else {
+        return false;
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return true;
 }
 
 std::string to_lower_copy(std::string s) {
@@ -519,14 +622,15 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeLoadModel(
 #endif
 }
 
-JNIEXPORT jint JNICALL
-Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
+static jint run_generate_stream(
         JNIEnv* env,
-        jobject /* thiz */,
         jlong handle,
         jstring prompt,
         jint maxTokens,
         jfloat temperature,
+        jfloat topP,
+        jint topK,
+        jboolean useChatTemplate,
         jobject callback) {
 #if GHOST_HAS_LLAMA
     GhostSession* session = find_session(handle);
@@ -536,9 +640,11 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
 
     session->cancel_requested.store(false);
     session->gen_tokens.store(0);
+    session->gen_jni_emits.store(0);
     session->gen_ttft_ms.store(-1);
     const int64_t t_start = now_ms();
     session->gen_start_ms.store(t_start);
+    session->gen_last_tok_ms.store(t_start);
     session->gen_phase.store(PHASE_TEMPLATE);
 
     const char* p_chars = prompt ? env->GetStringUTFChars(prompt, nullptr) : nullptr;
@@ -546,25 +652,69 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
     if (p_chars) env->ReleaseStringUTFChars(prompt, p_chars);
 
     jclass cb_cls = env->GetObjectClass(callback);
-    jmethodID on_token = env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)V");
+    jmethodID on_token_bytes = env->GetMethodID(cb_cls, "onTokenBytes", "([B)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jmethodID on_token_str = env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(cb_cls);
-    if (!on_token) {
+    if (!on_token_bytes && !on_token_str) {
         session->gen_phase.store(PHASE_IDLE);
         return -5;
     }
 
-    // Step 1: Apply model's chat template (or ChatML fallback) so Instruct models respond concisely with EOS.
+    // Step 1: Build prompt (raw completion bypasses chat template for engine isolation).
     bool tmpl_applied = false;
-    std::string tmpl_mode;
-    std::string prompt_str = apply_model_chat_template(session->model, raw_prompt, tmpl_applied, tmpl_mode);
-    session->chat_template_mode = tmpl_mode;
-    push_log_line("INFO", ("GEN start: template=" + tmpl_mode + " temp=" + std::to_string(temperature) + " maxTok=" + std::to_string(maxTokens)).c_str());
+    std::string tmpl_mode = "raw-completion";
+    std::string prompt_str = raw_prompt;
+    if (useChatTemplate == JNI_TRUE) {
+        prompt_str = apply_model_chat_template(session->model, raw_prompt, tmpl_applied, tmpl_mode);
+    }
+    const float safe_temp = (temperature == temperature && temperature >= 0.0f) ? temperature : 0.0f;
+    const float safe_top_p = (topP == topP && topP > 0.0f && topP <= 1.0f) ? topP : 0.9f;
+    const int32_t safe_top_k = (topK > 0) ? topK : 40;
+    const std::string sampler_desc = (safe_temp <= 0.001f)
+        ? "greedy(temp=0.0,pen=off)"
+        : ("top_k=" + std::to_string(safe_top_k) + ",top_p=" + std::to_string(safe_top_p).substr(0, 4) +
+           ",temp=" + std::to_string(safe_temp).substr(0, 4) + ",pen=off");
 
-    // Step 2: Tokenize (add_special=false when template already contains special tokens to avoid double-BOS).
+    // Step 2: Tokenize and resolve explicit stop token IDs (EOS, EOT, <|im_end|>, <|endoftext|>, ...).
     session->gen_phase.store(PHASE_TOKENIZE);
     const llama_vocab* vocab = llama_model_get_vocab(session->model);
+    std::vector<llama_token> stop_ids;
+    std::string stop_desc;
+    auto add_stop_id = [&](llama_token tid, const char* label) {
+        if (tid < 0) return;
+        for (llama_token existing : stop_ids) {
+            if (existing == tid) return;
+        }
+        stop_ids.push_back(tid);
+        if (!stop_desc.empty()) stop_desc += ",";
+        stop_desc += std::to_string(tid) + "(" + label + ")";
+    };
+
+    const llama_token bos_id = llama_vocab_bos(vocab);
+    const llama_token eos_id = llama_vocab_eos(vocab);
+    const llama_token eot_id = llama_vocab_eot(vocab);
+    add_stop_id(eos_id, "eos");
+    add_stop_id(eot_id, "eot");
+    for (const char* stop_str : kStopStrings) {
+        llama_token tmp_tok[4] = {-1, -1, -1, -1};
+        const int nt = llama_tokenize(
+            vocab, stop_str, static_cast<int32_t>(std::strlen(stop_str)), tmp_tok, 4, false, true
+        );
+        if (nt == 1 && tmp_tok[0] >= 0) {
+            add_stop_id(tmp_tok[0], stop_str);
+        }
+    }
+    if (stop_desc.empty()) stop_desc = "eog-only";
+    set_session_meta(session, tmpl_mode, sampler_desc, stop_desc);
+
+    log_stage(t_start, "INFO", "PROMPT_BUILT mode=" + tmpl_mode + " chars=" + std::to_string(prompt_str.size()) +
+        " preview=\"" + escape_preview(prompt_str) + "\"");
+    log_stage(t_start, "INFO", "STOP_IDS bos=" + std::to_string(bos_id) + " stops=[" + stop_desc + "]");
+
     std::vector<llama_token> tokens(prompt_str.size() + 64);
-    const bool add_bos = !tmpl_applied;
+    const bool add_bos = (useChatTemplate == JNI_FALSE) || !tmpl_applied;
     int n_tokens = llama_tokenize(
         vocab,
         prompt_str.c_str(),
@@ -587,37 +737,42 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
         );
     }
     if (n_tokens <= 0) {
-        push_log_line("ERR", "llama_tokenize returned no tokens.");
+        log_stage(t_start, "ERR", "TOKENIZE failed: returned " + std::to_string(n_tokens));
         session->gen_phase.store(PHASE_IDLE);
         return -4;
     }
     if (static_cast<uint32_t>(n_tokens) >= session->n_ctx) {
-        push_log_line("ERR", ("Prompt length " + std::to_string(n_tokens) + " exceeds ctx " + std::to_string(session->n_ctx)).c_str());
+        log_stage(t_start, "ERR", "TOKENIZE overflow: prompt=" + std::to_string(n_tokens) + " >= ctx=" + std::to_string(session->n_ctx));
         session->gen_phase.store(PHASE_IDLE);
         return -3;
     }
     tokens.resize(static_cast<size_t>(n_tokens));
-    push_log_line("INFO", ("Tokenized " + std::to_string(n_tokens) + " prompt token(s) (add_bos=" + (add_bos ? "1" : "0") + ")").c_str());
+    log_stage(t_start, "INFO", "TOKENIZED n=" + std::to_string(n_tokens) + "/" + std::to_string(session->n_ctx) +
+        " add_bos=" + (add_bos ? "1" : "0") + " sampler=" + sampler_desc + " cb=" + (on_token_bytes ? "bytes" : "str"));
 
-    // Step 3: Clear KV cache & prefill prompt in safe n_batch chunks.
+    // Step 3: Clear KV cache cleanly for back-to-back generations and prefill prompt in safe n_batch chunks.
     session->gen_phase.store(PHASE_PREFILL);
-    llama_memory_clear(llama_get_memory(session->ctx), true);
+    if (auto* mem = llama_get_memory(session->ctx)) {
+        llama_memory_clear(mem, true);
+    }
 
     llama_batch_ext* batch = llama_batch_ext_init(session->ctx);
     if (!batch) {
-        push_log_line("ERR", "llama_batch_ext_init failed.");
+        log_stage(t_start, "ERR", "llama_batch_ext_init failed.");
         session->gen_phase.store(PHASE_IDLE);
         return -2;
     }
 
     const uint32_t max_batch_u = llama_n_batch(session->ctx);
     const int32_t max_batch = (max_batch_u > 0) ? static_cast<int32_t>(max_batch_u) : 256;
+    log_stage(t_start, "INFO", "PREFILL_START tokens=" + std::to_string(n_tokens) + " max_batch=" + std::to_string(max_batch));
 
     llama_pos cur_pos = 0;
     int32_t last_logits_idx = -1;
+    int32_t prefill_chunks = 0;
     for (int32_t offset = 0; offset < n_tokens; offset += max_batch) {
         if (session->cancel_requested.load()) {
-            push_log_line("WARN", "Generation cancelled during prompt prefill.");
+            log_stage(t_start, "WARN", "CANCELLED during prefill before chunk " + std::to_string(prefill_chunks));
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_DONE);
             return -12;
@@ -630,7 +785,7 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
         for (int32_t j = 0; j < chunk; ++j) {
             int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[static_cast<size_t>(offset + j)]);
             if (idx < 0) {
-                push_log_line("ERR", ("llama_batch_ext_add_token failed at offset=" + std::to_string(offset)).c_str());
+                log_stage(t_start, "ERR", "llama_batch_ext_add_token failed at offset=" + std::to_string(offset));
                 llama_batch_ext_free(batch);
                 session->gen_phase.store(PHASE_IDLE);
                 return -4;
@@ -643,24 +798,31 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
             }
         }
         cur_pos += chunk;
+        prefill_chunks++;
 
         int32_t rc = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
         if (session->cancel_requested.load()) {
-            push_log_line("WARN", "llama_process aborted via cancel/watchdog during prefill.");
+            log_stage(t_start, "WARN", "ABORTED inside llama_process prefill chunk=" + std::to_string(prefill_chunks));
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_DONE);
             return -12;
         }
         if (rc != 0) {
-            push_log_line("ERR", ("llama_process failed on prompt chunk offset=" + std::to_string(offset) + " rc=" + std::to_string(rc)).c_str());
+            log_stage(t_start, "ERR", "PREFILL failed chunk=" + std::to_string(prefill_chunks) + " rc=" + std::to_string(rc));
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_IDLE);
             return -4;
         }
     }
-    push_log_line("INFO", ("Prefill complete in " + std::to_string(now_ms() - t_start) + "ms (logits_idx=" + std::to_string(last_logits_idx) + ")").c_str());
+    if (last_logits_idx < 0) {
+        log_stage(t_start, "ERR", "PREFILL produced invalid last_logits_idx=-1");
+        llama_batch_ext_free(batch);
+        session->gen_phase.store(PHASE_IDLE);
+        return -4;
+    }
+    log_stage(t_start, "INFO", "PREFILL_END chunks=" + std::to_string(prefill_chunks) + " logits_idx=" + std::to_string(last_logits_idx));
 
-    // Step 4: Initialize sampler safely — pure GREEDY when temperature <= 0.0 (never divide by 0.0!).
+    // Step 4: Initialize sampler safely — pure GREEDY at temp <= 0.001, zero penalty corruption.
     session->gen_phase.store(PHASE_SAMPLING);
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
@@ -669,12 +831,12 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
         session->gen_phase.store(PHASE_IDLE);
         return -2;
     }
-    if (temperature <= 0.001f) {
+    if (safe_temp <= 0.001f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
     } else {
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
-        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(safe_top_k));
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(safe_top_p, 1));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(safe_temp));
         llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     }
 
@@ -683,70 +845,89 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
         budget = static_cast<int32_t>(session->n_ctx) - n_tokens - 1;
     }
     if (budget <= 0) {
+        log_stage(t_start, "WARN", "Zero token budget remaining after prompt.");
         llama_sampler_free(smpl);
         llama_batch_ext_free(batch);
         session->gen_phase.store(PHASE_DONE);
         return 0;
     }
 
+    auto is_stop_token = [&](llama_token tok) -> bool {
+        if (llama_vocab_is_eog(vocab, tok)) return true;
+        for (llama_token s : stop_ids) {
+            if (tok == s) return true;
+        }
+        return false;
+    };
+
     std::string pending_out;
     int generated = 0;
-    int32_t sample_idx = (last_logits_idx >= 0) ? last_logits_idx : -1;
+    int jni_emits = 0;
+    int32_t sample_idx = last_logits_idx;
     bool hit_stop = false;
 
     for (int32_t i = 0; i < budget; ++i) {
         if (session->cancel_requested.load()) {
-            push_log_line("WARN", ("Generation cancelled after " + std::to_string(generated) + " token(s).").c_str());
+            log_stage(t_start, "WARN", "CANCELLED after sampled=" + std::to_string(generated) + " emits=" + std::to_string(jni_emits));
             llama_sampler_free(smpl);
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_DONE);
-            return generated > 0 ? generated : -12;
+            return -12;
         }
 
         llama_token new_token = llama_sampler_sample(smpl, session->ctx, sample_idx);
         llama_sampler_accept(smpl, new_token);
 
-        if (llama_vocab_is_eog(vocab, new_token)) {
-            push_log_line("INFO", ("Hit EOG token at step " + std::to_string(i)).c_str());
+        if (is_stop_token(new_token)) {
+            log_stage(t_start, "INFO", "STOP_TOKEN step=" + std::to_string(i) + " id=" + std::to_string(new_token));
             hit_stop = true;
             break;
         }
 
-        char piece[256];
-        int n = llama_token_to_piece(vocab, new_token, piece, sizeof(piece), 0, true);
+        char piece_buf[256];
+        int n = llama_token_to_piece(vocab, new_token, piece_buf, sizeof(piece_buf), 0, true);
+        std::string piece_str;
         if (n > 0) {
-            pending_out.append(piece, static_cast<size_t>(n));
+            piece_str.assign(piece_buf, static_cast<size_t>(n));
+        } else if (n < 0) {
+            std::vector<char> dyn(static_cast<size_t>(-n));
+            int n2 = llama_token_to_piece(vocab, new_token, dyn.data(), static_cast<int32_t>(dyn.size()), 0, true);
+            if (n2 > 0) piece_str.assign(dyn.data(), static_cast<size_t>(n2));
+        }
+
+        generated++;
+        session->gen_tokens.store(generated);
+        session->gen_last_tok_ms.store(now_ms());
+        if (generated == 1) {
+            const int64_t ttft = now_ms() - t_start;
+            session->gen_ttft_ms.store(ttft);
+            session->gen_phase.store(PHASE_DECODING);
+            log_stage(t_start, "INFO", "FIRST_TOKEN id=" + std::to_string(new_token) + " bytes=" + std::to_string(piece_str.size()) + " ttft=" + std::to_string(ttft) + "ms");
+        } else if (generated <= 6 || (generated % 16) == 0) {
+            log_stage(t_start, "INFO", "SAMPLED #" + std::to_string(generated) + " id=" + std::to_string(new_token) + " bytes=" + std::to_string(piece_str.size()));
+        }
+
+        if (!piece_str.empty()) {
+            pending_out.append(piece_str);
             bool stop_str = false;
             size_t stop_safe_len = check_stop_strings(pending_out, stop_str);
             size_t emit_len = stop_str ? stop_safe_len : utf8_complete_prefix_len(pending_out, stop_safe_len);
             if (emit_len > 0) {
                 std::string emit = pending_out.substr(0, emit_len);
                 pending_out.erase(0, emit_len);
-                jstring jstr = env->NewStringUTF(emit.c_str());
-                if (jstr) {
-                    env->CallVoidMethod(callback, on_token, jstr);
-                    env->DeleteLocalRef(jstr);
-                }
-                if (env->ExceptionCheck()) {
-                    push_log_line("ERR", "Java exception thrown inside TokenCallback; aborting generation.");
+                if (!emit_utf8_to_kotlin(env, callback, on_token_bytes, on_token_str, emit)) {
+                    log_stage(t_start, "ERR", "JNI callback failed/threw at step=" + std::to_string(i));
                     hit_stop = true;
                     break;
                 }
+                jni_emits++;
+                session->gen_jni_emits.store(jni_emits);
             }
             if (stop_str) {
-                push_log_line("INFO", ("Hit stop string at step " + std::to_string(i)).c_str());
+                log_stage(t_start, "INFO", "STOP_STRING step=" + std::to_string(i) + " id=" + std::to_string(new_token));
                 hit_stop = true;
                 break;
             }
-        }
-
-        generated++;
-        session->gen_tokens.store(generated);
-        if (generated == 1) {
-            int64_t ttft = now_ms() - t_start;
-            session->gen_ttft_ms.store(ttft);
-            session->gen_phase.store(PHASE_DECODING);
-            push_log_line("INFO", ("First token generated in " + std::to_string(ttft) + "ms").c_str());
         }
 
         if (i + 1 >= budget) break;
@@ -754,7 +935,7 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
         llama_batch_ext_clear(batch);
         int32_t next_idx = llama_batch_ext_add_token(batch, 0, new_token);
         if (next_idx < 0) {
-            push_log_line("ERR", ("llama_batch_ext_add_token failed on token step=" + std::to_string(i)).c_str());
+            log_stage(t_start, "ERR", "llama_batch_ext_add_token failed on step=" + std::to_string(i));
             llama_sampler_free(smpl);
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_IDLE);
@@ -767,14 +948,14 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
 
         int32_t rc = llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
         if (session->cancel_requested.load()) {
-            push_log_line("WARN", "llama_process aborted via cancel during decode.");
+            log_stage(t_start, "WARN", "ABORTED inside llama_process decode after sampled=" + std::to_string(generated));
             llama_sampler_free(smpl);
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_DONE);
-            return generated > 0 ? generated : -12;
+            return -12;
         }
         if (rc != 0) {
-            push_log_line("ERR", ("llama_process failed on token step=" + std::to_string(i) + " rc=" + std::to_string(rc)).c_str());
+            log_stage(t_start, "ERR", "DECODE failed on step=" + std::to_string(i) + " rc=" + std::to_string(rc));
             llama_sampler_free(smpl);
             llama_batch_ext_free(batch);
             session->gen_phase.store(PHASE_IDLE);
@@ -782,32 +963,56 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
         }
     }
 
-    // Flush any trailing non-stop characters buffered inside pending_out
+    // Flush any trailing valid UTF-8 characters buffered inside pending_out
     if (!hit_stop && !pending_out.empty()) {
         size_t flush_len = utf8_complete_prefix_len(pending_out, pending_out.size());
         if (flush_len > 0) {
             std::string emit = pending_out.substr(0, flush_len);
-            jstring jstr = env->NewStringUTF(emit.c_str());
-            if (jstr) {
-                env->CallVoidMethod(callback, on_token, jstr);
-                env->DeleteLocalRef(jstr);
-            }
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
+            if (emit_utf8_to_kotlin(env, callback, on_token_bytes, on_token_str, emit)) {
+                jni_emits++;
+                session->gen_jni_emits.store(jni_emits);
             }
         }
     }
 
-    int64_t total_ms = now_ms() - t_start;
-    push_log_line("INFO", ("GEN done: " + std::to_string(generated) + " token(s) in " + std::to_string(total_ms) + "ms").c_str());
+    log_stage(t_start, "INFO", "GEN_DONE sampled=" + std::to_string(generated) + " jni_emits=" + std::to_string(jni_emits) +
+        (hit_stop ? " stop=eos_or_seq" : " stop=max_tokens"));
     session->gen_phase.store(PHASE_DONE);
     llama_sampler_free(smpl);
     llama_batch_ext_free(batch);
     return generated;
 #else
-    (void) env; (void) handle; (void) prompt; (void) maxTokens; (void) temperature; (void) callback;
+    (void) env; (void) handle; (void) prompt; (void) maxTokens; (void) temperature;
+    (void) topP; (void) topK; (void) useChatTemplate; (void) callback;
     return -100;
 #endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStream(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong handle,
+        jstring prompt,
+        jint maxTokens,
+        jfloat temperature,
+        jobject callback) {
+    return run_generate_stream(env, handle, prompt, maxTokens, temperature, 0.9f, 40, JNI_TRUE, callback);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_core_ai_LlamaNativeBridge_nativeGenerateStreamEx(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong handle,
+        jstring prompt,
+        jint maxTokens,
+        jfloat temperature,
+        jfloat topP,
+        jint topK,
+        jboolean useChatTemplate,
+        jobject callback) {
+    return run_generate_stream(env, handle, prompt, maxTokens, temperature, topP, topK, useChatTemplate, callback);
 }
 
 JNIEXPORT void JNICALL
@@ -851,7 +1056,7 @@ Java_com_example_core_ai_LlamaNativeBridge_nativeSystemInfo(JNIEnv* env, jobject
 
 JNIEXPORT jstring JNICALL
 Java_com_example_core_ai_LlamaNativeBridge_nativeGetLastLogs(JNIEnv* env, jobject /* thiz */) {
-    std::string joined = get_log_ring_joined();
+    std::string joined = sanitize_mutf8(get_log_ring_joined());
     return env->NewStringUTF(joined.c_str());
 }
 
@@ -875,14 +1080,30 @@ JNIEXPORT jstring JNICALL
 Java_com_example_core_ai_LlamaNativeBridge_nativeGetGenStats(JNIEnv* env, jobject /* thiz */, jlong handle) {
     GhostSession* session = find_session(handle);
     if (!session) {
-        return env->NewStringUTF("PHASE=IDLE|TOKENS=0|ELAPSED_MS=0|TTFT_MS=-1");
+        return env->NewStringUTF("PHASE=IDLE|TOKENS=0|EMITS=0|ELAPSED_MS=0|TTFT_MS=-1|LAST_AGO_MS=0|TMPL=none|SAMPLER=none|STOPS=none");
     }
-    int64_t start = session->gen_start_ms.load();
-    int64_t elapsed = (start > 0) ? (now_ms() - start) : 0;
-    std::string out = std::string("PHASE=") + phase_name(session->gen_phase.load()) +
+    const int64_t now = now_ms();
+    const int64_t start = session->gen_start_ms.load();
+    const int64_t last_tok = session->gen_last_tok_ms.load();
+    const int64_t elapsed = (start > 0) ? (now - start) : 0;
+    const int64_t last_ago = (last_tok > 0) ? (now - last_tok) : elapsed;
+    std::string tmpl, sampler, stops;
+    {
+        std::lock_guard<std::mutex> lock(session->meta_mutex);
+        tmpl = session->chat_template_mode;
+        sampler = session->sampler_summary;
+        stops = session->stop_ids_summary;
+    }
+    std::string out = sanitize_mutf8(
+        std::string("PHASE=") + phase_name(session->gen_phase.load()) +
         "|TOKENS=" + std::to_string(session->gen_tokens.load()) +
+        "|EMITS=" + std::to_string(session->gen_jni_emits.load()) +
         "|ELAPSED_MS=" + std::to_string(elapsed) +
-        "|TTFT_MS=" + std::to_string(session->gen_ttft_ms.load());
+        "|TTFT_MS=" + std::to_string(session->gen_ttft_ms.load()) +
+        "|LAST_AGO_MS=" + std::to_string(last_ago) +
+        "|TMPL=" + tmpl +
+        "|SAMPLER=" + sampler +
+        "|STOPS=" + stops);
     return env->NewStringUTF(out.c_str());
 }
 

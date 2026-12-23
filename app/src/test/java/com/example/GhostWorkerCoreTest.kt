@@ -268,19 +268,50 @@ class GhostWorkerCoreTest {
     @Test
     fun `native gen stats parser handles valid telemetry and malformed strings`() {
         val parsed = com.example.core.ai.LlamaNativeBridge.parseGenStats(
-            "PHASE=DECODING|TOKENS=14|ELAPSED_MS=2100|TTFT_MS=640"
+            "PHASE=DECODING|TOKENS=14|EMITS=13|ELAPSED_MS=2100|TTFT_MS=640|LAST_AGO_MS=85|TMPL=gguf|SAMPLER=greedy(temp=0.0)|STOPS=151645,151643"
         )
         assertEquals("DECODING", parsed.phase)
         assertEquals(14, parsed.tokens)
+        assertEquals(13, parsed.jniEmits)
         assertEquals(2100L, parsed.elapsedMs)
         assertEquals(640L, parsed.ttftMs)
+        assertEquals(85L, parsed.lastTokenAgoMs)
+        assertEquals("gguf", parsed.templateMode)
+        assertEquals("greedy(temp=0.0)", parsed.samplerSummary)
+        assertEquals("151645,151643", parsed.stopIdsSummary)
 
         val fallback = com.example.core.ai.LlamaNativeBridge.parseGenStats("")
         assertEquals("IDLE", fallback.phase)
         assertEquals(0, fallback.tokens)
+        assertEquals(0, fallback.jniEmits)
         assertEquals(0L, fallback.elapsedMs)
         assertEquals(-1L, fallback.ttftMs)
+        assertEquals(0L, fallback.lastTokenAgoMs)
+        assertEquals("none", fallback.templateMode)
+        assertEquals("none", fallback.samplerSummary)
+        assertEquals("none", fallback.stopIdsSummary)
         assertEquals(-12L, com.example.core.ai.LlamaNativeBridge.ERR_ABORTED)
+    }
+
+    @Test
+    fun `token callback decodes multibyte Bangla and emoji utf8 bytes cleanly`() {
+        val received = mutableListOf<String>()
+        val callback = object : com.example.core.ai.LlamaNativeBridge.TokenCallback {
+            override fun onToken(piece: String) {
+                received.add(piece)
+            }
+        }
+        val bangla = "ঢাকা"
+        val emoji = "🔥"
+        callback.onTokenBytes(bangla.toByteArray(Charsets.UTF_8))
+        callback.onTokenBytes(emoji.toByteArray(Charsets.UTF_8))
+        assertEquals(listOf("ঢাকা", "🔥"), received)
+    }
+
+    @Test
+    fun `watchdog timeouts match documented 30s ttft and 15s stall limits`() {
+        assertEquals(30_000L, LocalLlamaProvider.TTFT_TIMEOUT_MS)
+        assertEquals(15_000L, LocalLlamaProvider.STALL_TIMEOUT_MS)
     }
 
     @Test

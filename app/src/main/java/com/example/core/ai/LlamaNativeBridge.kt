@@ -14,6 +14,9 @@ object LlamaNativeBridge {
 
     interface TokenCallback {
         fun onToken(piece: String)
+        fun onTokenBytes(bytes: ByteArray) {
+            onToken(bytes.toString(Charsets.UTF_8))
+        }
     }
 
     const val ERR_IO_OR_PERMISSION = -1L
@@ -33,8 +36,13 @@ object LlamaNativeBridge {
     data class GenStats(
         val phase: String = "IDLE",
         val tokens: Int = 0,
+        val jniEmits: Int = 0,
         val elapsedMs: Long = 0L,
         val ttftMs: Long = -1L,
+        val lastTokenAgoMs: Long = 0L,
+        val templateMode: String = "none",
+        val samplerSummary: String = "none",
+        val stopIdsSummary: String = "none",
     )
 
     fun parseGenStats(raw: String): GenStats {
@@ -46,8 +54,13 @@ object LlamaNativeBridge {
         return GenStats(
             phase = map["PHASE"] ?: "IDLE",
             tokens = map["TOKENS"]?.toIntOrNull() ?: 0,
+            jniEmits = map["EMITS"]?.toIntOrNull() ?: 0,
             elapsedMs = map["ELAPSED_MS"]?.toLongOrNull() ?: 0L,
             ttftMs = map["TTFT_MS"]?.toLongOrNull() ?: -1L,
+            lastTokenAgoMs = map["LAST_AGO_MS"]?.toLongOrNull() ?: 0L,
+            templateMode = map["TMPL"] ?: "none",
+            samplerSummary = map["SAMPLER"] ?: "none",
+            stopIdsSummary = map["STOPS"] ?: "none",
         )
     }
 
@@ -148,6 +161,17 @@ object LlamaNativeBridge {
         prompt: String,
         maxTokens: Int,
         temperature: Float,
+        callback: TokenCallback,
+    ): Int
+
+    external fun nativeGenerateStreamEx(
+        handle: Long,
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        useChatTemplate: Boolean,
         callback: TokenCallback,
     ): Int
 

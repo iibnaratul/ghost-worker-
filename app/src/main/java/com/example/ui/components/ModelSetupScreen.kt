@@ -52,13 +52,18 @@ import java.util.Locale
 fun ModelSetupScreen(
     modelState: ModelRuntimeState,
     hardware: DeviceHardwareSnapshot,
+    smokeTestLabel: String = "",
     smokeTestOutput: String = "",
     smokeTestRunning: Boolean = false,
     onPickModel: () -> Unit,
     onCopyInternal: () -> Unit,
     onLoadModel: () -> Unit,
     onUnloadModel: () -> Unit,
+    onRunRawTest: () -> Unit = {},
     onRunSmokeTest: () -> Unit = {},
+    onRunBanglaTest: () -> Unit = {},
+    onRunLongCancelTest: () -> Unit = {},
+    onRunWatchdogTest: () -> Unit = {},
     onCancelInference: () -> Unit = {},
     onClose: () -> Unit,
 ) {
@@ -127,6 +132,8 @@ fun ModelSetupScreen(
                 if (modelState.lastTtftMs >= 0L) {
                     InfoRow("TIME TO FIRST TOKEN", "${modelState.lastTtftMs} ms")
                 }
+                Spacer(Modifier.height(8.dp))
+                VerificationChecklistRow(modelState = modelState)
                 if (modelState.copyProgressPercent != null) {
                     Spacer(Modifier.height(10.dp))
                     Text("COPYING TO APP STORAGE: ${modelState.copyProgressPercent}%", style = MaterialTheme.typography.labelSmall, color = SignalCyan)
@@ -153,11 +160,11 @@ fun ModelSetupScreen(
                 }
             }
 
-            // On-device streaming smoke test (only when loaded, generating, or has prior output)
-            if (modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING || smokeTestOutput.isNotBlank()) {
+            // On-device generation diagnostics & acceptance tests
+            if (modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING || smokeTestOutput.isNotBlank() || modelState.genElapsedMs > 0L) {
                 GhostPanel(borderColor = if (smokeTestRunning) SignalCyan else SignalGreen) {
                     SectionHeader(
-                        title = "STREAMING SMOKE TEST",
+                        title = "GENERATION DIAGNOSTICS & TESTS",
                         meta = if (smokeTestRunning) {
                             "${modelState.genPhase} · ${modelState.genTokenCount}T"
                         } else if (modelState.lastTokensPerSec > 0f) {
@@ -167,26 +174,51 @@ fun ModelSetupScreen(
                         },
                     )
                     Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Prompt: \"Answer in one short sentence: What is 2 + 2?\" (chat template auto, max 48 tokens, greedy temp 0.0, 30s TTFT watchdog)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = GlyphDim,
-                    )
-                    if (smokeTestRunning || modelState.genElapsedMs > 0L) {
-                        Spacer(Modifier.height(6.dp))
-                        val elapsedSec = modelState.genElapsedMs / 1000f
-                        val ttftText = if (modelState.lastTtftMs >= 0L) " · TTFT ${modelState.lastTtftMs}ms" else ""
+                    if (smokeTestLabel.isNotBlank()) {
+                        InfoRow("ACTIVE TEST", smokeTestLabel)
+                    } else {
                         Text(
-                            text = "PHASE: ${modelState.genPhase} · TOKENS: ${modelState.genTokenCount} · ELAPSED: ${String.format(Locale.US, "%.1f", elapsedSec)}s$ttftText",
+                            text = "Start with RAW COMPLETION to isolate template/EOS issues vs engine/sampler/JNI. Watchdogs: 30s TTFT · 15s mid-stream stall.",
                             style = MaterialTheme.typography.labelSmall,
-                            color = SignalCyan,
+                            color = GlyphDim,
                         )
                     }
-                    if (smokeTestOutput.isNotBlank()) {
+                    if (smokeTestRunning || modelState.genElapsedMs > 0L || modelState.genTokenCount > 0 || modelState.genKtReceived > 0) {
                         Spacer(Modifier.height(6.dp))
-                        Text(smokeTestOutput, style = MaterialTheme.typography.bodySmall, color = GlyphWhite)
+                        val elapsedSec = modelState.genElapsedMs / 1000f
+                        val ttftText = if (modelState.lastTtftMs >= 0L) "${modelState.lastTtftMs}ms" else "—"
+                        val tpsText = if (modelState.lastTokensPerSec > 0f) "${String.format(Locale.US, "%.1f", modelState.lastTokensPerSec)}" else "—"
+                        InfoRow("PHASE", modelState.genPhase)
+                        InfoRow("SAMPLED / JNI→KT", "${modelState.genTokenCount} · ${modelState.genJniEmits}→${modelState.genKtReceived}")
+                        InfoRow("ELAPSED / TTFT / TOK/S", "${String.format(Locale.US, "%.1f", elapsedSec)}s · $ttftText · $tpsText")
                     }
-                    Spacer(Modifier.height(8.dp))
+                    if (modelState.lastTemplateMode.isNotBlank() && modelState.lastTemplateMode != "none") {
+                        InfoRow("TEMPLATE", modelState.lastTemplateMode)
+                    }
+                    if (modelState.lastSamplerSummary.isNotBlank() && modelState.lastSamplerSummary != "none") {
+                        InfoRow("SAMPLER", modelState.lastSamplerSummary)
+                    }
+                    if (modelState.lastStopIdsSummary.isNotBlank() && modelState.lastStopIdsSummary != "none") {
+                        InfoRow("STOP IDS", modelState.lastStopIdsSummary)
+                    }
+                    if (smokeTestOutput.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(OledBlack)
+                                .border(1.dp, HairlineBorder)
+                                .padding(10.dp),
+                        ) {
+                            Text(
+                                text = smokeTestOutput,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = GlyphWhite,
+                                modifier = Modifier.testTag("model_setup_smoke_output"),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
                     if (smokeTestRunning) {
                         GhostActionButton(
                             label = "CANCEL GENERATION",
@@ -195,12 +227,44 @@ fun ModelSetupScreen(
                             modifier = Modifier.fillMaxWidth().testTag("model_setup_smoke_cancel"),
                         )
                     } else if (modelState.status == ModelRuntimeStatus.READY_LOADED) {
-                        GhostActionButton(
-                            label = "RUN SMOKE TEST (STREAM)",
-                            onClick = onRunSmokeTest,
-                            primary = true,
-                            modifier = Modifier.fillMaxWidth().testTag("model_setup_smoke_run"),
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                GhostActionButton(
+                                    label = "RAW COMPLETION",
+                                    onClick = onRunRawTest,
+                                    primary = true,
+                                    modifier = Modifier.weight(1f).testTag("model_setup_raw_run"),
+                                )
+                                GhostActionButton(
+                                    label = "CHAT SMOKE (2+2)",
+                                    onClick = onRunSmokeTest,
+                                    modifier = Modifier.weight(1f).testTag("model_setup_smoke_run"),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                GhostActionButton(
+                                    label = "BANGLA TEST",
+                                    onClick = onRunBanglaTest,
+                                    modifier = Modifier.weight(1f).testTag("model_setup_bangla_run"),
+                                )
+                                GhostActionButton(
+                                    label = "LONG (CANCEL)",
+                                    onClick = onRunLongCancelTest,
+                                    modifier = Modifier.weight(1f).testTag("model_setup_long_run"),
+                                )
+                            }
+                            GhostActionButton(
+                                label = "WATCHDOG (OVERSIZED)",
+                                onClick = onRunWatchdogTest,
+                                modifier = Modifier.fillMaxWidth().testTag("model_setup_watchdog_run"),
+                            )
+                        }
                     }
                 }
             }
@@ -303,6 +367,43 @@ fun ModelSetupScreen(
             }
         }
     }
+}
+
+@Composable
+private fun VerificationChecklistRow(modelState: ModelRuntimeState) {
+    val libLoaded = modelState.nativeLibraryLoaded
+    val fileValid = modelState.headerInfo?.isValid == true
+    val inRam = modelState.status == ModelRuntimeStatus.READY_LOADED || modelState.status == ModelRuntimeStatus.GENERATING
+    val firstTok = modelState.lastTtftMs >= 0L
+    val completed = modelState.genPhase == "DONE" && modelState.genTokenCount > 0
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            CheckChip(label = "LIB PRESENT", ok = libLoaded, modifier = Modifier.weight(1f))
+            CheckChip(label = "LIB LOADED", ok = libLoaded, modifier = Modifier.weight(1f))
+            CheckChip(label = "MODEL FILE", ok = fileValid, modifier = Modifier.weight(1f))
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            CheckChip(label = "IN RAM", ok = inRam, modifier = Modifier.weight(1f))
+            CheckChip(label = "FIRST TOK", ok = firstTok, modifier = Modifier.weight(1f))
+            CheckChip(label = "COMPLETED", ok = completed, modifier = Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun CheckChip(label: String, ok: Boolean, modifier: Modifier = Modifier) {
+    val accent = if (ok) SignalGreen else GlyphDim
+    Text(
+        text = if (ok) "● $label" else "○ $label",
+        style = MaterialTheme.typography.labelSmall,
+        color = accent,
+        maxLines = 1,
+        modifier = modifier
+            .background(OledBlack)
+            .border(1.dp, if (ok) SignalGreen else HairlineBorder)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+    )
 }
 
 @Composable

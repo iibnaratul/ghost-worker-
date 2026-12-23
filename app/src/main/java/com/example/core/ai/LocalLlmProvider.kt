@@ -20,6 +20,13 @@ interface LocalLlmProvider {
     suspend fun loadModel(): Result<Unit>
     suspend fun unloadModel(reason: String? = null)
     fun onMemoryPressure(critical: Boolean)
-    fun generateStream(prompt: String, maxTokens: Int = 512, temperature: Float = 0.2f): Flow<String>
+    fun generateStream(
+        prompt: String,
+        maxTokens: Int = 512,
+        temperature: Float = 0.7f,
+        topP: Float = 0.9f,
+        topK: Int = 40,
+        useChatTemplate: Boolean = true,
+    ): Flow<String>
     fun cancelGeneration()
 }

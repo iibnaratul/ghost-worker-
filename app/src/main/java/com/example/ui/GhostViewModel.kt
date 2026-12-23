@@ -399,6 +399,9 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
     private val _smokeTestOutput = MutableStateFlow("")
     val smokeTestOutput: StateFlow<String> = _smokeTestOutput.asStateFlow()
 
+    private val _smokeTestLabel = MutableStateFlow("")
+    val smokeTestLabel: StateFlow<String> = _smokeTestLabel.asStateFlow()
+
     private val _smokeTestRunning = MutableStateFlow(false)
     val smokeTestRunning: StateFlow<Boolean> = _smokeTestRunning.asStateFlow()
 
@@ -406,37 +409,113 @@ class GhostViewModel(private val repo: GhostRepository) : ViewModel() {
         repo.llmProvider.cancelGeneration()
     }
 
-    fun runModelSmokeTest() {
+    fun runRawCompletionTest() = runDiagnosticGeneration(
+        label = "RAW COMPLETION (no template)",
+        prompt = "The capital of Bangladesh is",
+        maxTokens = 32,
+        temperature = 0.0f,
+        topP = 0.9f,
+        topK = 40,
+        useChatTemplate = false,
+    )
+
+    fun runModelSmokeTest() = runDiagnosticGeneration(
+        label = "CHAT SMOKE (2 + 2)",
+        prompt = "Answer in one short sentence: What is 2 + 2?",
+        maxTokens = 48,
+        temperature = 0.0f,
+        topP = 0.9f,
+        topK = 40,
+        useChatTemplate = true,
+    )
+
+    fun runBanglaTest() = runDiagnosticGeneration(
+        label = "BANGLA TEST",
+        prompt = "বাংলাদেশের রাজধানী কী? এক বাক্যে উত্তর দাও।",
+        maxTokens = 64,
+        temperature = 0.7f,
+        topP = 0.9f,
+        topK = 40,
+        useChatTemplate = true,
+    )
+
+    fun runLongCancelTest() = runDiagnosticGeneration(
+        label = "LONG (CANCEL TEST)",
+        prompt = "Write a detailed numbered list of 20 practical tips to organize files on an Android phone.",
+        maxTokens = 256,
+        temperature = 0.7f,
+        topP = 0.9f,
+        topK = 40,
+        useChatTemplate = true,
+    )
+
+    fun runWatchdogOversizedTest() = runDiagnosticGeneration(
+        label = "WATCHDOG (OVERSIZED)",
+        prompt = List(1300) { "token" }.joinToString(" "),
+        maxTokens = 16,
+        temperature = 0.0f,
+        topP = 0.9f,
+        topK = 40,
+        useChatTemplate = false,
+    )
+
+    private fun runDiagnosticGeneration(
+        label: String,
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        useChatTemplate: Boolean,
+    ) {
         if (_smokeTestRunning.value) return
         viewModelScope.launch {
             _smokeTestRunning.value = true
+            _smokeTestLabel.value = label
             _smokeTestOutput.value = ""
             val sb = StringBuilder()
             val startMs = System.currentTimeMillis()
+            var lastUiEmitMs = 0L
             var tokenCount = 0
             try {
                 repo.llmProvider.generateStream(
-                    prompt = "Answer in one short sentence: What is 2 + 2?",
-                    maxTokens = 48,
-                    temperature = 0.0f,
+                    prompt = prompt,
+                    maxTokens = maxTokens,
+                    temperature = temperature,
+                    topP = topP,
+                    topK = topK,
+                    useChatTemplate = useChatTemplate,
                 ).collect { piece ->
                     tokenCount++
                     sb.append(piece)
-                    _smokeTestOutput.value = sb.toString()
+                    val now = System.currentTimeMillis()
+                    if (tokenCount == 1 || (now - lastUiEmitMs) >= 50L) {
+                        lastUiEmitMs = now
+                        _smokeTestOutput.value = sb.toString()
+                    }
                 }
                 val runtimeAfter = repo.modelState.value
-                val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000f
-                val tps = if (runtimeAfter.lastTokensPerSec > 0f) runtimeAfter.lastTokensPerSec else if (tokenCount > 0) tokenCount / sec else 0f
-                val ttftPart = if (runtimeAfter.lastTtftMs >= 0L) " · TTFT ${runtimeAfter.lastTtftMs}ms" else ""
-                val summary = if (tokenCount > 0) {
-                    "Smoke test OK: $tokenCount tokens (${String.format(java.util.Locale.US, "%.1f", tps)} tok/s$ttftPart)"
+                val finalText = sb.toString()
+                if (runtimeAfter.genPhase == "CANCELLED") {
+                    _smokeTestOutput.value = if (finalText.isNotBlank()) "$finalText\n\n[cancelled]" else "[cancelled before first token]"
+                    emitToast("$label cancelled ($tokenCount chunks kept).")
                 } else {
-                    "Smoke test returned 0 tokens."
+                    _smokeTestOutput.value = finalText
+                    val sec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000f
+                    val tps = if (runtimeAfter.lastTokensPerSec > 0f) runtimeAfter.lastTokensPerSec else if (tokenCount > 0) tokenCount / sec else 0f
+                    val ttftPart = if (runtimeAfter.lastTtftMs >= 0L) " · TTFT ${runtimeAfter.lastTtftMs}ms" else ""
+                    val summary = if (runtimeAfter.genTokenCount > 0 || tokenCount > 0) {
+                        "$label OK: ${runtimeAfter.genTokenCount}T (${String.format(java.util.Locale.US, "%.1f", tps)} tok/s$ttftPart)"
+                    } else {
+                        "$label returned 0 tokens."
+                    }
+                    emitToast(summary)
                 }
-                emitToast(summary)
             } catch (t: Throwable) {
-                _smokeTestOutput.value = "ERROR: ${t.message ?: t.javaClass.simpleName}"
-                emitToast(t.message ?: "Smoke test failed.")
+                val partial = sb.toString()
+                val errLine = "ERROR: ${t.message ?: t.javaClass.simpleName}"
+                _smokeTestOutput.value = if (partial.isNotBlank()) "$partial\n\n$errLine" else errLine
+                emitToast(t.message ?: "$label failed.")
             } finally {
                 _smokeTestRunning.value = false
                 refreshHardware()
